@@ -1,4 +1,4 @@
-# ModelScope IPv6 Download Assistant
+# ModelScope IO
 
 面向 Windows 和 Linux 的 ModelScope 下载助手。先生成下载计划，再按计划下载；CDN 直链默认强制走 IPv6，其余文件使用普通 IPv4 下载路径。
 
@@ -10,7 +10,7 @@
 
 版本变化见 [更新日志](CHANGELOG.md)。
 
-> **开发设计**　[ModelScope IO 命令与计划](docs/modelscope-io.md) · [仓库同步与恢复](docs/sync.md)。下文仍为已发布的 `ms-ipv6` 用法，`ms-io` 命令尚未实现。
+> **开发设计**　[ModelScope IO 命令与计划](docs/modelscope-io.md) · [仓库同步与恢复](docs/sync.md)。本分支已迁移下载功能，仓库同步仍处于设计阶段。
 
 ## 安装
 
@@ -26,42 +26,51 @@ python -m pip install .
 
 ```bash
 # 生成计划，自动识别仓库类型
-ms-ipv6 plan Qwen/Qwen3-0.6B
+ms-io plan download ms://Qwen/Qwen3-0.6B
+
+# 离线审阅文件清单和预计下载量
+ms-io show model__Qwen__Qwen3-0.6B.json
 
 # 检查 CDN 直链域名的 IPv6 解析
-ms-ipv6 test model__Qwen__Qwen3-0.6B.json --raw-dns auto
+ms-io test model__Qwen__Qwen3-0.6B.json --raw-dns auto
 
 # 按计划下载
-ms-ipv6 download model__Qwen__Qwen3-0.6B.json --local-dir ./downloads/Qwen3-0.6B -v
+ms-io apply model__Qwen__Qwen3-0.6B.json --local-dir ./downloads/Qwen3-0.6B -v
 ```
 
 数据集使用相同流程：
 
 ```bash
-ms-ipv6 plan tencent-community/CL-bench
-ms-ipv6 download dataset__tencent-community__CL-bench.json --local-dir ./downloads/CL-bench
+ms-io plan download ms://tencent-community/CL-bench
+ms-io apply dataset__tencent-community__CL-bench.json --local-dir ./downloads/CL-bench
 ```
 
 计划默认命名为 `{repo_type}__{repo_id}.json`，仓库 ID 中的 `/` 替换为 `__`。也可通过 `--output` 指定输出文件。
 
+## 从 ms-ipv6 迁移
+
+新发行包和命令为 `ms-io`，Python 包为 `ms_io`。此分支从源码安装，不提供旧命令别名。原 `plan` 改为 `plan download`，原 `download` 改为 `apply`，DNS 子命令仍用 `test`。旧版 v1 下载计划可直接用于 show、test 和 apply。
+
+新计划包含 `kind=download`、`schema_version=1`、源 URI 和内容摘要 `plan_id`。只执行可信来源的计划，摘要用于检错。下载仍使用 master，未固定 Git 提交。需要追踪变更时重新生成计划。带查询参数的 CDN 直链只记录主机名，执行时重新获取，私有仓库需在执行环境配置凭据。任一文件下载失败时 apply 返回非零退出码。
+
 ## 生成计划
 
 ```text
-ms-ipv6 plan [auto|model|dataset] <repo_id> [选项]
+ms-io plan download [auto|model|dataset] <repo_id> [选项]
 ```
 
-省略类型时，分别查询模型和数据集元数据。只有一种类型可访问时自动选定；两种类型均可访问时，提示手动指定。仓库不存在或不可见时提示检查 ID、站点和权限；网络、认证或服务错误直接报错。
+仓库可写为 `ms://owner/repo` 或 `owner/repo`。省略类型时，分别查询模型和数据集元数据。只有一种类型可访问时自动选定；两种类型均可访问时，提示手动指定。仓库不存在或不可见时提示检查 ID、站点和权限；网络、认证或服务错误直接报错。
 
 原有手动指定方式继续有效：
 
 ```bash
-ms-ipv6 plan model Qwen/Qwen3-0.6B
-ms-ipv6 plan dataset tencent-community/CL-bench
+ms-io plan download model Qwen/Qwen3-0.6B
+ms-io plan download dataset tencent-community/CL-bench
 ```
 
 | 选项 | 说明 |
 | --- | --- |
-| `--output FILE` | 指定计划输出路径 |
+| `-o, --output FILE` | 指定计划输出路径 |
 | `--allow-pattern PATTERN` | 只保留匹配的文件，可重复指定 |
 | `--ignore-pattern PATTERN` | 排除匹配的文件，可重复指定，优先于允许规则 |
 | `--token TOKEN` | 显式指定 ModelScope token |
@@ -70,7 +79,7 @@ ms-ipv6 plan dataset tencent-community/CL-bench
 过滤规则区分大小写，按远端仓库的 `/` 路径匹配。目录模式可写为 `weights/`，文件模式可写为 `*.safetensors`：
 
 ```bash
-ms-ipv6 plan Qwen/Qwen3-0.6B --allow-pattern "*.safetensors" --ignore-pattern "*.tmp" --output weights.json
+ms-io plan download ms://Qwen/Qwen3-0.6B --allow-pattern "*.safetensors" --ignore-pattern "*.tmp" --output weights.json
 ```
 
 认证优先级为：`--token`、环境变量 `MODELSCOPE_API_TOKEN`、Hub 客户端保存的凭据。公开仓库无需登录。可通过 `MODELSCOPE_ENDPOINT` 指定站点，例如 `https://modelscope.cn` 或 `https://modelscope.ai`。
@@ -80,7 +89,7 @@ Token 用于仓库查询和直链探测，不写入计划文件。后续下载�
 ## 执行下载
 
 ```text
-ms-ipv6 download <plan.json> --local-dir <DIR> [选项]
+ms-io apply <plan.json> --local-dir <DIR> [选项]
 ```
 
 | 选项 | 说明 |
@@ -97,8 +106,8 @@ ms-ipv6 download <plan.json> --local-dir <DIR> [选项]
 重新执行时默认跳过已有目标文件；未完成文件从头下载。下载内容先写入 `.part` 临时文件，校验通过后替换目标文件。
 
 ```bash
-ms-ipv6 download weights.json --local-dir ./weights --workers 8 --timeout 120
-ms-ipv6 download weights.json --local-dir ./weights --overwrite
+ms-io apply weights.json --local-dir ./weights --workers 8 --timeout 120
+ms-io apply weights.json --local-dir ./weights --overwrite
 ```
 
 ## IPv6 与 DNS
@@ -115,15 +124,15 @@ ms-ipv6 download weights.json --local-dir ./weights --overwrite
 `test` 子命令只检查 raw 域名解析，不下载文件。默认测试所有内置 DNS 和系统解析；相同域名会合并处理：
 
 ```bash
-ms-ipv6 test weights.json
-ms-ipv6 test weights.json --raw-dns auto
-ms-ipv6 test weights.json --raw-dns aliyun --raw-dns system
+ms-io test weights.json
+ms-io test weights.json --raw-dns auto
+ms-io test weights.json --raw-dns aliyun --raw-dns system
 ```
 
 如果接受使用 raw URL 直接连接，可显式开启：
 
 ```bash
-ms-ipv6 download weights.json --local-dir ./weights --allow-raw-direct
+ms-io apply weights.json --local-dir ./weights --allow-raw-direct
 ```
 
 该选项会在下载前输出提示，并解除 raw 文件的 IPv6 强制。
@@ -132,7 +141,7 @@ ms-ipv6 download weights.json --local-dir ./weights --allow-raw-direct
 
 | 情况 | 处理 |
 | --- | --- |
-| 自动识别提示类型歧义 | 使用 `plan model <repo_id>` 或 `plan dataset <repo_id>` |
+| 自动识别提示类型歧义 | 使用 `plan download model <repo_id>` 或 `plan download dataset <repo_id>` |
 | 仓库不存在或不可见 | 核对 ID、站点、token 及仓库权限 |
 | raw 域名没有 AAAA | 尝试指定 DNS；接受直接连接时使用 `--allow-raw-direct` |
 | 解析成功但 IPv6 连接失败 | 检查本机 IPv6 出口，使用 `-v` 查看连接日志 |
@@ -143,10 +152,11 @@ ms-ipv6 download weights.json --local-dir ./weights --allow-raw-direct
 查看完整参数或版本：
 
 ```bash
-ms-ipv6 plan --help
-ms-ipv6 download --help
-ms-ipv6 test --help
-ms-ipv6 --version
+ms-io plan download --help
+ms-io apply --help
+ms-io show --help
+ms-io test --help
+ms-io --version
 ```
 
 ## 开发与发布
@@ -155,8 +165,8 @@ ms-ipv6 --version
 
 ```bash
 uv sync --extra dev --locked
-uv run --no-sync ruff check ms_ipv6 tests
-uv run --no-sync ruff format --check ms_ipv6 tests
+uv run --no-sync ruff check src tests
+uv run --no-sync ruff format --check src tests
 uv run --no-sync pytest -q -k "not test_ipv6_connection"
 ```
 
@@ -177,7 +187,7 @@ uv build
 uv run --no-sync twine check dist/*
 ```
 
-Bash 环境也可使用 `scripts/` 中的构建和上传脚本。正式发布前同步 `pyproject.toml` 与 `ms_ipv6/__init__.py` 的版本号，并将 [更新日志](CHANGELOG.md) 的“未发布”条目归入对应版本。
+Bash 环境也可使用 `scripts/` 中的构建和上传脚本。正式发布前同步 `pyproject.toml` 与 `src/ms_io/__init__.py` 的版本号，并将 [更新日志](CHANGELOG.md) 的“未发布”条目归入对应版本。
 
 ## 许可证
 

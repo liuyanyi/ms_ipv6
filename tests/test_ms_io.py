@@ -1,5 +1,5 @@
 """
-Tests for the ms_ipv6 package
+Tests for the ms_io package
 """
 
 import json
@@ -10,9 +10,9 @@ from urllib.parse import urlparse
 
 import pytest
 
-from ms_ipv6.cli import create_parser
-from ms_ipv6.downloader import ModelScopeDownloader
-from ms_ipv6.utils import (
+from ms_io.cli import create_parser
+from ms_io.download.downloader import ModelScopeDownloader
+from ms_io.utils import (
     create_ipv6_session,
     expand_raw_dns_resolvers,
     normalize_raw_dns,
@@ -101,7 +101,7 @@ class TestModelScopeDownloader:
             ],
         )
         monkeypatch.setattr(
-            "ms_ipv6.downloader.resolve_aaaa_records", lambda *a, **k: []
+            "ms_io.download.downloader.resolve_aaaa_records", lambda *a, **k: []
         )
 
         summary = ModelScopeDownloader().download_from_plan(
@@ -124,7 +124,7 @@ class TestModelScopeDownloader:
             ],
         )
         monkeypatch.setattr(
-            "ms_ipv6.downloader.resolve_aaaa_records",
+            "ms_io.download.downloader.resolve_aaaa_records",
             lambda *a, **k: pytest.fail("AAAA should not be resolved"),
         )
         downloader = ModelScopeDownloader(use_ipv4=True)
@@ -166,7 +166,9 @@ class TestModelScopeDownloader:
                 return ["2606:4700::1"]
             return []
 
-        monkeypatch.setattr("ms_ipv6.downloader.resolve_aaaa_records", fake_resolve)
+        monkeypatch.setattr(
+            "ms_io.download.downloader.resolve_aaaa_records", fake_resolve
+        )
 
         summary = ModelScopeDownloader().test_raw_dns_from_plan(
             str(plan_path),
@@ -209,7 +211,9 @@ class TestModelScopeDownloader:
                 return ["2606:4700::1"]
             return []
 
-        monkeypatch.setattr("ms_ipv6.downloader.resolve_aaaa_records", fake_resolve)
+        monkeypatch.setattr(
+            "ms_io.download.downloader.resolve_aaaa_records", fake_resolve
+        )
 
         summary = ModelScopeDownloader().test_raw_dns_from_plan(
             str(plan_path),
@@ -246,9 +250,11 @@ class TestModelScopeDownloader:
                 return ["2606:4700::1"]
             return []
 
-        monkeypatch.setattr("ms_ipv6.downloader.resolve_aaaa_records", fake_resolve)
         monkeypatch.setattr(
-            "ms_ipv6.downloader.create_forced_ipv6_session",
+            "ms_io.download.downloader.resolve_aaaa_records", fake_resolve
+        )
+        monkeypatch.setattr(
+            "ms_io.download.downloader.create_forced_ipv6_session",
             lambda host_address_map, **kwargs: FakeClient(b"data"),
         )
 
@@ -350,7 +356,7 @@ class TestCli:
         parser = create_parser()
         args = parser.parse_args(
             [
-                "download",
+                "apply",
                 "plan.json",
                 "--local-dir",
                 "downloads",
@@ -366,7 +372,7 @@ class TestCli:
         assert not hasattr(args, "only_no_raw")
 
         default_args = parser.parse_args(
-            ["download", "plan.json", "--local-dir", "downloads"]
+            ["apply", "plan.json", "--local-dir", "downloads"]
         )
         assert default_args.raw_dns == "auto"
 

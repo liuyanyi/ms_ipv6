@@ -5,13 +5,22 @@ import sys
 import pytest
 from modelscope_hub import NetworkError
 
-from ms_ipv6.cli import create_parser, main
-from ms_ipv6.downloader import ModelScopeDownloader
+from ms_io.cli import create_parser, main
+from ms_io.download.downloader import ModelScopeDownloader
 
 
 def test_plan_parser_explicit_type():
     args = create_parser().parse_args(
-        ["plan", "model", "owner/repo", "--allow-pattern", "*.bin", "--token", "token"]
+        [
+            "plan",
+            "download",
+            "model",
+            "owner/repo",
+            "--allow-pattern",
+            "*.bin",
+            "--token",
+            "token",
+        ]
     )
     assert args.repo_type == "model"
     assert args.repo_id == "owner/repo"
@@ -30,7 +39,16 @@ def test_plan_main_forwards_auto_type(monkeypatch):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["ms-ipv6", "plan", "--output", "plan.json", "owner/repo", "--token", "token"],
+        [
+            "ms-io",
+            "plan",
+            "download",
+            "--output",
+            "plan.json",
+            "owner/repo",
+            "--token",
+            "token",
+        ],
     )
     main()
     assert captured["repo_type"] == "auto"
@@ -45,8 +63,75 @@ def test_plan_main_reports_detection_error(error_type, monkeypatch, capsys):
         raise error_type("probe failed")
 
     monkeypatch.setattr(ModelScopeDownloader, "generate_plan", generate_plan)
-    monkeypatch.setattr(sys, "argv", ["ms-ipv6", "plan", "owner/repo"])
+    monkeypatch.setattr(sys, "argv", ["ms-io", "plan", "download", "owner/repo"])
     with pytest.raises(SystemExit) as caught:
         main()
     assert caught.value.code == 1
     assert "probe failed" in capsys.readouterr().out
+
+
+def test_download_uri_and_short_output(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(
+        ModelScopeDownloader, "generate_plan", lambda self, **kw: captured.update(kw)
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ms-io", "plan", "download", "ms://owner/repo", "-o", "files.json"],
+    )
+    main()
+    assert captured["repo_id"] == "owner/repo"
+    assert captured["output"] == "files.json"
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "hf://owner/repo",
+        "ms://user@owner/repo",
+        "ms://owner/repo?a=b",
+        "ms://owner/repo/dir",
+        "../repo",
+    ],
+)
+def test_invalid_download_source(uri, monkeypatch):
+    monkeypatch.setattr(
+        ModelScopeDownloader,
+        "generate_plan",
+        lambda *a, **kw: pytest.fail("unexpected network access"),
+    )
+    monkeypatch.setattr(sys, "argv", ["ms-io", "plan", "download", uri])
+    with pytest.raises(SystemExit, match="1"):
+        main()
+
+
+def test_download_cli_legacy_plan(tmp_path, monkeypatch, capsys):
+    plan = tmp_path / "old.json"
+    plan.write_text(
+        '{"version":1,"files":[{"path":"file.bin","url":"https://example.org/data","size":3}]}'
+    )
+    monkeypatch.setattr(sys, "argv", ["ms-io", "show", str(plan)])
+    main()
+    output = capsys.readouterr().out
+    assert "file.bin" in output and "3 known bytes" in output
+    assert "example.org" not in output
+    (tmp_path / "file.bin").write_bytes(b"abc")
+    monkeypatch.setattr(
+        sys, "argv", ["ms-io", "apply", str(plan), "--local-dir", str(tmp_path)]
+    )
+    main()
+    assert "skipped=1" in capsys.readouterr().out
+
+
+def test_failed_download_exit_status(monkeypatch):
+    monkeypatch.setattr(
+        ModelScopeDownloader,
+        "download_from_plan",
+        lambda *a, **kw: {"total": 1, "success": 0, "failed": 1, "skipped": 0},
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["ms-io", "apply", "plan.json", "--local-dir", "."]
+    )
+    with pytest.raises(SystemExit, match="1"):
+        main()

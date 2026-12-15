@@ -1,8 +1,8 @@
 # ModelScope IO · 命令与计划
 
-状态为设计稿。当前可用命令见 [README](../README.md)。同步协议和验收用例见 [仓库同步与恢复](sync.md)。
+下载 CLI 已迁移，当前用法见 [README](../README.md)。仓库间同步仍为设计稿，协议和验收用例见 [仓库同步与恢复](sync.md)。
 
-ModelScope IO 是社区维护的 ModelScope 下载与仓库迁移工具。计划将仓库更名为 `modelscope-io`，发行包与 CLI 使用 `ms-io`，Python 导入名为 `ms_io`。本次只引入设计文档，保留现有包、入口和发布流程。新包名仍需通过 PyPI 发布检查。
+ModelScope IO 是社区维护的 ModelScope 下载与仓库迁移工具。发行包与 CLI 使用 `ms-io`，Python 导入名为 `ms_io`。GitHub 仓库更名和 PyPI 发布单独处理。
 
 ## 先审阅，再执行
 
@@ -16,9 +16,9 @@ ms-io show qwen.json
 ms-io apply qwen.json --local-dir ./models/Qwen3-0.6B
 ```
 
-下载也接受原有的 `Qwen/Qwen3-0.6B` 简写。沿用模型与数据集自动识别、显式类型选择、路径过滤和 IPv6 下载策略。下载目标目录及 DNS 选项属于执行环境。迁移时保留旧下载计划的读取能力，缺少固定版本的旧计划必须提示其保证范围，禁止将其解释为同步计划。
+下载也接受原有的 `Qwen/Qwen3-0.6B` 简写。沿用模型与数据集自动识别、显式类型选择、路径过滤和 IPv6 下载策略。下载目标目录及 DNS 选项属于执行环境。当前下载计划使用 master，保留旧下载计划的读取能力，缺少固定版本的旧计划必须提示其保证范围，禁止将其解释为同步计划。
 
-### 仓库间同步
+### 仓库间同步（尚未实现）
 
 ```bash
 ms-io plan sync hf://example/model ms://my-org/model-gb202 \

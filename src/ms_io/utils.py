@@ -1,5 +1,5 @@
 """
-Utility functions for the ms_ipv6 package
+Utility functions for the ms_io package
 """
 
 import ipaddress
@@ -7,8 +7,9 @@ import os
 import socket
 import struct
 import sys
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any
 
 import httpcore
 import httpx
@@ -16,7 +17,7 @@ from loguru import logger
 
 RAW_DNS_PROVIDER_ORDER = ["aliyun", "tencent", "cloudflare", "google", "quad9"]
 
-RAW_DNS_PROVIDERS: Dict[str, List[str]] = {
+RAW_DNS_PROVIDERS: dict[str, list[str]] = {
     "aliyun": ["2400:3200::1", "2400:3200:baba::1", "223.5.5.5", "223.6.6.6"],
     "tencent": ["2402:4e00::", "2402:4e00:1::", "119.29.29.29"],
     "system": [],
@@ -111,7 +112,7 @@ def is_ipv6_available() -> bool:
         return False
 
 
-def normalize_raw_dns(raw_dns: Optional[str]) -> Tuple[str, List[str]]:
+def normalize_raw_dns(raw_dns: str | None) -> tuple[str, list[str]]:
     """归一化 raw 专用 DNS 参数，返回展示名称和服务器列表。"""
     if raw_dns is None or raw_dns.strip() == "":
         return "auto", []
@@ -131,14 +132,14 @@ def normalize_raw_dns(raw_dns: Optional[str]) -> Tuple[str, List[str]]:
 
 
 def expand_raw_dns_resolvers(
-    raw_dns: Optional[Iterable[str]] = None,
-) -> List[Tuple[str, List[str]]]:
+    raw_dns: Iterable[str] | None = None,
+) -> list[tuple[str, list[str]]]:
     """展开 raw DNS 配置为可逐项测试的解析器列表。"""
     specs = list(raw_dns or [])
     if not specs:
         specs = [*RAW_DNS_PROVIDER_ORDER, "system"]
 
-    resolvers: List[Tuple[str, List[str]]] = []
+    resolvers: list[tuple[str, list[str]]] = []
     seen = set()
     for spec in specs:
         for item in str(spec).split(","):
@@ -200,7 +201,7 @@ def _skip_dns_name(data: bytes, offset: int) -> int:
         offset += length
 
 
-def _query_dns_aaaa(hostname: str, server: str, timeout: float = 3.0) -> List[str]:
+def _query_dns_aaaa(hostname: str, server: str, timeout: float = 3.0) -> list[str]:
     transaction_id = struct.unpack("!H", os.urandom(2))[0]
     query = (
         struct.pack("!HHHHHH", transaction_id, 0x0100, 1, 0, 0, 0)
@@ -264,8 +265,8 @@ def resolve_aaaa_records(
     hostname: str,
     port: int = 443,
     *,
-    dns_servers: Optional[Sequence[str]] = None,
-) -> List[str]:
+    dns_servers: Sequence[str] | None = None,
+) -> list[str]:
     """解析 hostname 的真实 AAAA 记录，过滤 IPv4-mapped IPv6 地址。"""
     try:
         literal_ip = ipaddress.ip_address(hostname)
@@ -317,9 +318,9 @@ def resolve_aaaa_records(
 
 def _replace_pool_with_logging_backend(
     transport: httpx.HTTPTransport,
-    on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]],
+    on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None,
     record_last: bool,
-    host_address_map: Optional[Dict[str, Sequence[str]]] = None,
+    host_address_map: dict[str, Sequence[str]] | None = None,
 ) -> None:
     """替换transport的连接池，使用带日志记录的网络后端
 
@@ -368,10 +369,10 @@ class _ConnectionLoggingNetworkBackend(httpcore.NetworkBackend):
     def __init__(
         self,
         backend: httpcore.NetworkBackend,
-        on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+        on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
         record_last: bool = False,
         parent_transport: Any = None,
-        host_address_map: Optional[Dict[str, Sequence[str]]] = None,
+        host_address_map: dict[str, Sequence[str]] | None = None,
     ):
         self._backend = backend
         self._on_connect = on_connect
@@ -386,14 +387,14 @@ class _ConnectionLoggingNetworkBackend(httpcore.NetworkBackend):
         self,
         host: str,
         port: int,
-        timeout: Optional[float] = None,
-        local_address: Optional[str] = None,
-        socket_options: Optional[list] = None,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: list | None = None,
     ) -> httpcore.NetworkStream:
         """连接TCP并记录连接信息"""
         mapped_addresses = self._host_address_map.get(host.lower(), [])
         candidate_hosts = mapped_addresses or [host]
-        last_error: Optional[Exception] = None
+        last_error: Exception | None = None
         stream = None
         connected_host = host
 
@@ -472,8 +473,8 @@ class _ConnectionLoggingNetworkBackend(httpcore.NetworkBackend):
     def connect_unix_socket(
         self,
         path: str,
-        timeout: Optional[float] = None,
-        socket_options: Optional[list] = None,
+        timeout: float | None = None,
+        socket_options: list | None = None,
     ) -> httpcore.NetworkStream:
         return self._backend.connect_unix_socket(path, timeout, socket_options)
 
@@ -491,7 +492,7 @@ class IPv6OnlyHTTPTransport(httpx.HTTPTransport):
     def __init__(
         self,
         *args: Any,
-        on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+        on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
         record_last: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -503,8 +504,8 @@ class IPv6OnlyHTTPTransport(httpx.HTTPTransport):
         """
         self._on_connect = on_connect
         self._record_last = record_last
-        self.last_socket_family: Optional[int] = None
-        self.last_sockaddr: Optional[Tuple[Any, ...]] = None
+        self.last_socket_family: int | None = None
+        self.last_sockaddr: tuple[Any, ...] | None = None
 
         # httpx 提示使用 IPv6：通过 local_address 参数
         super().__init__(*args, local_address="::", **kwargs)
@@ -523,7 +524,7 @@ class IPv4OnlyHTTPTransport(httpx.HTTPTransport):
     def __init__(
         self,
         *args: Any,
-        on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+        on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
         record_last: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -535,8 +536,8 @@ class IPv4OnlyHTTPTransport(httpx.HTTPTransport):
         """
         self._on_connect = on_connect
         self._record_last = record_last
-        self.last_socket_family: Optional[int] = None
-        self.last_sockaddr: Optional[Tuple[Any, ...]] = None
+        self.last_socket_family: int | None = None
+        self.last_sockaddr: tuple[Any, ...] | None = None
 
         super().__init__(*args, local_address="0.0.0.0", **kwargs)
 
@@ -550,7 +551,7 @@ class ObservingHTTPTransport(httpx.HTTPTransport):
     def __init__(
         self,
         *args: Any,
-        on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+        on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
         record_last: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -562,8 +563,8 @@ class ObservingHTTPTransport(httpx.HTTPTransport):
         """
         self._on_connect = on_connect
         self._record_last = record_last
-        self.last_socket_family: Optional[int] = None
-        self.last_sockaddr: Optional[Tuple[Any, ...]] = None
+        self.last_socket_family: int | None = None
+        self.last_sockaddr: tuple[Any, ...] | None = None
 
         super().__init__(*args, **kwargs)
 
@@ -576,16 +577,16 @@ class ForcedIPv6HTTPTransport(httpx.HTTPTransport):
 
     def __init__(
         self,
-        host_address_map: Dict[str, Sequence[str]],
+        host_address_map: dict[str, Sequence[str]],
         *args: Any,
-        on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+        on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
         record_last: bool = False,
         **kwargs: Any,
     ) -> None:
         self._on_connect = on_connect
         self._record_last = record_last
-        self.last_socket_family: Optional[int] = None
-        self.last_sockaddr: Optional[Tuple[Any, ...]] = None
+        self.last_socket_family: int | None = None
+        self.last_sockaddr: tuple[Any, ...] | None = None
 
         super().__init__(*args, local_address="::", **kwargs)
         _replace_pool_with_logging_backend(
@@ -598,7 +599,7 @@ class ForcedIPv6HTTPTransport(httpx.HTTPTransport):
 
 def create_observing_session(
     *,
-    on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+    on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
     record_last: bool = False,
 ) -> httpx.Client:
     """创建带连接观察能力的 httpx 客户端
@@ -619,7 +620,7 @@ def create_observing_session(
 
 def create_ipv6_session(
     *,
-    on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+    on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
     record_last: bool = False,
 ) -> httpx.Client:
     """
@@ -640,9 +641,9 @@ def create_ipv6_session(
 
 
 def create_forced_ipv6_session(
-    host_address_map: Dict[str, Sequence[str]],
+    host_address_map: dict[str, Sequence[str]],
     *,
-    on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+    on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
     record_last: bool = False,
 ) -> httpx.Client:
     """创建将指定域名强制连接到 IPv6 地址的 httpx 客户端。"""
@@ -657,7 +658,7 @@ def create_forced_ipv6_session(
 
 def create_ipv4_session(
     *,
-    on_connect: Optional[Callable[[socket.socket, Tuple[Any, ...]], None]] = None,
+    on_connect: Callable[[socket.socket, tuple[Any, ...]], None] | None = None,
     record_last: bool = False,
 ) -> httpx.Client:
     """
@@ -686,10 +687,10 @@ def get_default_cache_dir() -> str:
     """
     if os.name == "nt":  # Windows
         base_dir = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
-        return os.path.join(base_dir, "ms_ipv6", "cache")
+        return os.path.join(base_dir, "ms-io", "cache")
     else:  # Unix-like
         base_dir = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
-        return os.path.join(base_dir, "ms_ipv6")
+        return os.path.join(base_dir, "ms-io")
 
 
 def get_file_size_human(size_bytes: int) -> str:

@@ -1,19 +1,19 @@
-# MS IPV6 Project Instructions
+# ModelScope IO Project Instructions
 
 This is a Python package project for assisting with ModelScope downloads. The project uses modern Python packaging with `pyproject.toml` only.
 
 ## Project Structure
 
-- Command-line interface using Click
+- Command-line interface using argparse
 - ModelScope download functionality
 - IPV6 network support
 - Modern Python packaging (pyproject.toml only)
 
 ## Key Components
 
-- `ms_ipv6/cli.py`: Command-line interface
-- `ms_ipv6/downloader.py`: Core download functionality  
-- `ms_ipv6/utils.py`: Utility functions
+- `src/ms_io/cli.py`: Command-line interface
+- `src/ms_io/download/downloader.py`: Core download functionality
+- `src/ms_io/utils.py`: Utility functions
 - `pyproject.toml`: Complete project configuration (dependencies, dev tools, metadata)
 
 ## Installation
@@ -42,8 +42,8 @@ pip install -e ".[dev]"
 All dependencies are managed in `pyproject.toml`:
 
 ### Production Dependencies
-- `click`: For command-line interface
-- `requests`: For HTTP requests
+- `modelscope-hub`: Repository metadata
+- `httpx`: For HTTP requests
 
 ### Development Dependencies
 - `ruff`: For linting and formatting

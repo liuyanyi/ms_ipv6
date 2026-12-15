@@ -49,9 +49,9 @@ jobs:
       - name: Install
         run: python -m pip install -e ".[dev]"
       - name: Lint
-        run: python -m ruff check ms_ipv6 tests
+        run: python -m ruff check src tests
       - name: Check formatting
-        run: python -m ruff format --check ms_ipv6 tests
+        run: python -m ruff format --check src tests
       # Public IPv6 connectivity depends on the runner's network, not its OS.
       - name: Test without external IPv6 connectivity
         run: python -m pytest -q -k "not test_ipv6_connection"

@@ -14,7 +14,7 @@ from modelscope_hub import (
     PermissionDeniedError,
 )
 
-from ms_ipv6.downloader import ModelScopeDownloader
+from ms_io.download.downloader import ModelScopeDownloader
 
 
 @pytest.fixture
@@ -104,13 +104,15 @@ def test_generate_plan_with_hub_client(
     plan_text = Path(path).read_text(encoding="utf-8")
     plan = json.loads(plan_text)
     assert path == str(tmp_path / f"{repo_type}__owner__repo.json")
-    assert plan["version"] == 1
+    assert plan["schema_version"] == 1
+    assert plan["kind"] == "download"
+    assert plan["source"] == "ms://owner/repo"
     assert plan["revision"] == "master"
     assert plan["repo_type"] == repo_type
     assert plan["endpoint"] == "https://modelscope.cn"
     assert plan["file_count"] == 1
     file = plan["files"][0]
-    assert file["path"] == str(Path("weights") / "中文 + shard.bin")
+    assert file["path"] == "weights/中文 + shard.bin"
     assert file["remote_path"] == "weights/中文 + shard.bin"
     assert file["sha256"] == sha256
     assert file["size"] == 2048
@@ -290,3 +292,61 @@ def test_auto_repo_type_propagates_probe_errors(
         )
     assert caught.value is error
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        '{"kind":"sync","schema_version":1,"files":[]}',
+        '{"kind":"download","schema_version":2,"files":[]}',
+        '{"files":[],"files":[]}',
+        '{"files":[{"path":"../bad","url":"https://example.org"}]}',
+        '{"files":[{"path":"a","url":"https://a"},{"path":"a/b","url":"https://b"}]}',
+    ],
+)
+def test_reject_bad_plan_before_download(data, tmp_path):
+    path = tmp_path / "plan.json"
+    path.write_text(data)
+    with pytest.raises(ValueError):
+        ModelScopeDownloader().download_from_plan(
+            str(path), local_dir=str(tmp_path / "out")
+        )
+    assert not (tmp_path / "out").exists()
+
+
+def test_signed_redirect_and_plan_digest(hub_environment, tmp_path, monkeypatch):
+    from modelscope_hub import FileInfo
+
+    from ms_io.download import downloader
+    from ms_io.download.plan import load_plan
+
+    monkeypatch.setattr(
+        HubApi,
+        "list_repo_files",
+        lambda *a, **kw: [FileInfo(path="weights.bin", size=3)],
+    )
+    urls = iter(
+        ["https://example.org/bin?sig=old", "https://example.org/bin?sig=fresh"]
+    )
+    monkeypatch.setattr(downloader, "_resolve_raw_url", lambda *a, **kw: next(urls))
+    client = ModelScopeDownloader()
+    path = Path(client.generate_plan(repo_id="ms://owner/repo", repo_type="model"))
+    assert "sig=old" not in path.read_text()
+    plan = load_plan(str(path))
+    assert plan["files"][0]["refresh_raw"]
+
+    def serve(request):
+        assert request.url.params["sig"] == "fresh"
+        return httpx.Response(200, content=b"abc")
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as session:
+        client._session = session
+        result = client.download_from_plan(
+            str(path), local_dir=str(tmp_path / "out"), allow_raw_direct=True, workers=1
+        )
+        assert result["success"] == 1
+    assert (tmp_path / "out/weights.bin").read_bytes() == b"abc"
+    plan["files"][0]["path"] = "other"
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="摘要"):
+        load_plan(str(path))

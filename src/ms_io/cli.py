@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Command Line Interface for ModelScope IPV6 Download Assistant
+Command Line Interface for ModelScope IO Download Assistant
 """
 
 import argparse
@@ -9,7 +9,8 @@ from loguru import logger
 from modelscope_hub import HubError
 
 from . import __version__
-from .downloader import ModelScopeDownloader
+from .download.downloader import ModelScopeDownloader
+from .download.plan import repository_id, show_plan
 from .utils import setup_logging
 
 
@@ -21,17 +22,20 @@ def create_parser() -> argparse.ArgumentParser:
 
     # 主解析器不再包含公共参数，禁止在子命令前书写全局选项
     parser = argparse.ArgumentParser(
-        description="ModelScope IPV6 下载助手",
-        prog="ms-ipv6",
+        description="ModelScope IO 下载助手",
+        prog="ms-io",
     )
 
-    parser.add_argument("--version", action="version", version=f"ms-ipv6 {__version__}")
+    parser.add_argument("--version", action="version", version=f"ms-io {__version__}")
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # 子命令：plan（生成下载计划）——不支持配置 IPv6
-    plan_parser = subparsers.add_parser(
-        "plan", parents=[common], help="生成下载计划 _msv6.json"
+    plans = subparsers.add_parser("plan", help="生成计划").add_subparsers(
+        dest="kind", required=True
+    )
+    plan_parser = plans.add_parser(
+        "download", parents=[common], help="生成 ModelScope 下载计划"
     )
     plan_parser.add_argument(
         "repo_type",
@@ -40,8 +44,9 @@ def create_parser() -> argparse.ArgumentParser:
         choices=["auto", "model", "dataset"],
         help="仓库类型，省略时自动识别；可指定 model 或 dataset",
     )
-    plan_parser.add_argument("repo_id", help="仓库ID，例如: user/repo")
+    plan_parser.add_argument("repo_id", help="ms://owner/repo 或 owner/repo")
     plan_parser.add_argument(
+        "-o",
         "--output",
         required=False,
         help="计划文件输出路径（.json）。未提供时，默认输出到 repo_type__<repo_id替换为__>.json",
@@ -62,9 +67,12 @@ def create_parser() -> argparse.ArgumentParser:
         help="忽略下载的通配模式，可多次使用，例如 --ignore-pattern '*.tmp'",
     )
 
-    # 子命令：download（根据计划下载）——raw 文件默认强制 IPv6
+    show = subparsers.add_parser("show", help="离线审阅计划")
+    show.add_argument("plan_file")
+
+    # 子命令：apply（根据计划下载）——raw 文件默认强制 IPv6
     dl_parser = subparsers.add_parser(
-        "download", parents=[common], help="根据下载计划执行下载"
+        "apply", parents=[common], help="根据下载计划执行下载"
     )
     dl_parser.add_argument(
         "--allow-raw-direct",
@@ -76,7 +84,7 @@ def create_parser() -> argparse.ArgumentParser:
         default="auto",
         help="raw_url AAAA 解析使用的 DNS：auto/system/aliyun/tencent/cloudflare/google/quad9 或自定义DNS地址，默认 auto",
     )
-    dl_parser.add_argument("plan_file", help="计划文件路径（_msv6.json）")
+    dl_parser.add_argument("plan_file", help="计划文件路径（.json）")
     dl_parser.add_argument(
         "--local-dir", required=True, help="文件保存的本地根目录（必填）"
     )
@@ -97,7 +105,7 @@ def create_parser() -> argparse.ArgumentParser:
     test_parser = subparsers.add_parser(
         "test", parents=[common], help="测试计划中 raw_url 的 AAAA 解析"
     )
-    test_parser.add_argument("plan_file", help="计划文件路径（_msv6.json）")
+    test_parser.add_argument("plan_file", help="计划文件路径（.json）")
     test_parser.add_argument(
         "--raw-dns",
         action="append",
@@ -105,7 +113,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     # 子命令：version（显示版本信息）
-    subparsers.add_parser("version", help="显示 ms-ipv6 版本")
+    subparsers.add_parser("version", help="显示 ms-io 版本")
 
     return parser
 
@@ -115,32 +123,42 @@ def main() -> None:
     parser = create_parser()
     args = parser.parse_args()
 
+    if args.command == "apply" and (args.workers < 1 or args.timeout < 1):
+        parser.error("--workers 和 --timeout 必须为正整数")
+
     # --verbose 控制日志级别（DEBUG）
     enable_debug = bool(getattr(args, "verbose", False))
-    # 在 download 子命令下启用 tqdm 兼容的日志 sink，避免覆盖进度条
-    setup_logging(enable_debug, use_tqdm=(args.command == "download"))
+    # 在 apply 子命令下启用 tqdm 兼容的日志 sink，避免覆盖进度条
+    setup_logging(enable_debug, use_tqdm=(args.command == "apply"))
 
     if args.command == "version":
-        logger.info(f"ms-ipv6 {__version__}")
+        logger.info(f"ms-io {__version__}")
         return
 
-    downloader = ModelScopeDownloader(use_ipv4=(args.command == "download"))
+    if args.command == "show":
+        try:
+            show_plan(args.plan_file)
+        except (ValueError, OSError) as e:
+            parser.error(str(e))
+        return
+
+    downloader = ModelScopeDownloader(use_ipv4=(args.command == "apply"))
 
     if args.command == "plan":
         try:
             plan_path = downloader.generate_plan(
                 repo_type=args.repo_type,
-                repo_id=args.repo_id,
+                repo_id=repository_id(args.repo_id),
                 output=args.output,
                 token=getattr(args, "token", None),
                 allow_pattern=args.allow_pattern,
                 ignore_pattern=args.ignore_pattern,
             )
-        except (HubError, ValueError) as e:
+        except (HubError, ValueError, OSError) as e:
             logger.error("计划生成失败: {}", e)
             raise SystemExit(1) from None
         logger.info(f"下载计划已生成: {plan_path}")
-    elif args.command == "download":
+    elif args.command == "apply":
         try:
             summary = downloader.download_from_plan(
                 args.plan_file,
@@ -160,6 +178,8 @@ def main() -> None:
                 **summary
             )
         )
+        if summary["failed"]:
+            raise SystemExit(1)
     elif args.command == "test":
         try:
             downloader.test_raw_dns_from_plan(

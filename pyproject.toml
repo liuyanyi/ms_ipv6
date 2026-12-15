@@ -3,9 +3,9 @@ requires = ["setuptools>=45", "wheel", "setuptools_scm[toml]>=6.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ms-ipv6"
-version = "0.3.0"
-description = "A Python package to assist with ModelScope downloads"
+name = "ms-io"
+version = "0.4.0"
+description = "ModelScope IO: plan-based downloads with IPv6 support"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -41,7 +41,7 @@ dev = [
 ]
 
 [project.scripts]
-ms-ipv6 = "ms_ipv6.cli:main"
+ms-io = "ms_io.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/liuyanyi/ms_ipv6"
@@ -49,11 +49,11 @@ Repository = "https://github.com/liuyanyi/ms_ipv6"
 Issues = "https://github.com/liuyanyi/ms_ipv6/issues"
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["ms_ipv6*"]
+where = ["src"]
+include = ["ms_io*"]
 
 [tool.ruff]
-target-version = "py38"
+target-version = "py310"
 line-length = 88
 exclude = [
     ".conda",

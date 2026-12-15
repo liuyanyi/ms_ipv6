@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
 from threading import Lock
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -20,8 +20,7 @@ from loguru import logger
 from modelscope_hub import FileInfo, HubApi, HubConfig, NotExistError
 from tqdm import tqdm
 
-from .schema import Plan, PlanFile
-from .utils import (
+from ..utils import (
     create_forced_ipv6_session,
     create_ipv4_session,
     create_ipv6_session,
@@ -31,6 +30,34 @@ from .utils import (
     normalize_raw_dns,
     resolve_aaaa_records,
 )
+from .plan import load_plan, plan_id, repository_id, validate_files
+from .schema import Plan, PlanFile
+
+
+# 解析重定向，获得可用的 raw_url（不下载，仅做跳转探测）
+def _resolve_raw_url(
+    u: str,
+    *,
+    headers: dict[str, str] | None = None,
+    cookies: CookieJar | None = None,
+) -> str | None:
+    try:
+        # 允许重定向，拿最终的 URL；使用 stream 避免下载主体
+        with httpx.Client(follow_redirects=True) as _tmp_client:
+            with _tmp_client.stream(
+                "GET",
+                u,
+                timeout=10,
+                headers=headers,
+                cookies=cookies,
+            ) as r:
+                r.raise_for_status()
+                # 存在重定向历史并且最终 URL 与原始不同，则视为直链
+                if r.history and str(r.url) != u and not r.url.userinfo:
+                    return str(r.url)
+    except Exception:
+        return None
+    return None
 
 
 class ModelScopeDownloader:
@@ -38,7 +65,7 @@ class ModelScopeDownloader:
 
     def __init__(
         self,
-        cache_dir: Optional[str] = None,
+        cache_dir: str | None = None,
         use_ipv6: bool = False,
         use_ipv4: bool = False,
     ):
@@ -53,11 +80,11 @@ class ModelScopeDownloader:
         if use_ipv4 and use_ipv6:
             raise ValueError("use_ipv4 与 use_ipv6 不能同时使用")
 
-        self.cache_dir = cache_dir or os.path.expanduser("~/.cache/ms_ipv6")
+        self.cache_dir = cache_dir or os.path.expanduser("~/.cache/ms-io")
         self.use_ipv6 = use_ipv6
         self.use_ipv4 = use_ipv4
         # 用于去重相邻的连接日志
-        self._last_conn_log: Optional[tuple] = None
+        self._last_conn_log: tuple | None = None
 
         # 确保缓存目录存在
         os.makedirs(self.cache_dir, exist_ok=True)
@@ -122,37 +149,34 @@ class ModelScopeDownloader:
         self,
         plan_path: str,
         *,
-        raw_dns: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
+        raw_dns: list[str] | None = None,
+    ) -> dict[str, Any]:
         """测试计划中 raw_url 域名的 AAAA 解析，不执行下载。"""
         from rich import box
         from rich.console import Console
         from rich.table import Table
         from rich.text import Text
 
-        with open(plan_path, encoding="utf-8") as f:
-            plan: Plan = json.load(f)
+        files = load_plan(plan_path)["files"]
 
-        files: List[PlanFile] = plan.get("files", [])  # type: ignore[assignment]
-        if not isinstance(files, list):
-            raise ValueError("计划文件不合法：缺少 files")
-
-        raw_files = [item for item in files if item.get("raw_url")]
+        raw_files = [
+            item for item in files if item.get("raw_url") or item.get("raw_host")
+        ]
         auto_mode = any(
             item.strip().lower() == "auto"
             for spec in (raw_dns or [])
             for item in str(spec).split(",")
         )
         resolvers = expand_raw_dns_resolvers(["auto"] if auto_mode else raw_dns)
-        raw_hosts: Dict[str, List[str]] = {}
-        invalid_raw_files: List[Dict[str, Any]] = []
-        rows: List[Dict[str, Any]] = []
+        raw_hosts: dict[str, list[str]] = {}
+        invalid_raw_files: list[dict[str, Any]] = []
+        rows: list[dict[str, Any]] = []
         raw_hosts_with_v6 = set()
 
         for item in sorted(raw_files, key=lambda x: x.get("path", "")):
             rel_path = item.get("path", "")
             raw_url = str(item.get("raw_url", ""))
-            hostname = urlparse(raw_url).hostname
+            hostname = item.get("raw_host") or urlparse(raw_url).hostname
             if not hostname:
                 invalid_raw_files.append(
                     {
@@ -170,7 +194,7 @@ class ModelScopeDownloader:
         for hostname, paths in sorted(raw_hosts.items()):
             if auto_mode:
                 selected_label = "auto"
-                selected_addresses: List[str] = []
+                selected_addresses: list[str] = []
                 for dns_label, dns_servers in resolvers:
                     addresses = resolve_aaaa_records(
                         hostname,
@@ -318,13 +342,13 @@ class ModelScopeDownloader:
         skip_existing: bool = True,
         timeout: int = 60,
         allow_raw_direct: bool = False,
-        raw_dns: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        raw_dns: str | None = None,
+    ) -> dict[str, Any]:
         """
         根据计划文件下载所有条目。
 
         Args:
-            plan_path: 计划文件路径（_msv6.json）
+            plan_path: 计划文件路径（.json）
             local_dir: 本地保存根目录（必填）
             workers: 并发线程数
             overwrite: 是否覆盖已存在文件
@@ -336,13 +360,8 @@ class ModelScopeDownloader:
         Returns:
             下载结果统计信息字典
         """
-        # 读取计划
-        with open(plan_path, encoding="utf-8") as f:
-            plan: Plan = json.load(f)
-
-        files: List[PlanFile] = plan.get("files", [])  # type: ignore[assignment]
-        if not isinstance(files, list):
-            raise ValueError("计划文件不合法：缺少 files")
+        plan = load_plan(plan_path)
+        files = plan["files"]
 
         # 根据大小从小到大排序；未知大小（None 或缺失）排后
         def _size_key(f: PlanFile):
@@ -359,8 +378,8 @@ class ModelScopeDownloader:
         raw_dns_label, raw_dns_servers = normalize_raw_dns(raw_dns)
         auto_raw_dns_resolvers = expand_raw_dns_resolvers(["auto"])
         dns_lock = Lock()
-        raw_host_aaaa_cache: Dict[str, tuple] = {}
-        raw_session_cache: Dict[str, httpx.Client] = {}
+        raw_host_aaaa_cache: dict[str, tuple] = {}
+        raw_session_cache: dict[str, httpx.Client] = {}
 
         def _get_raw_host_aaaa(hostname: str) -> tuple:
             with dns_lock:
@@ -370,7 +389,7 @@ class ModelScopeDownloader:
 
             if raw_dns_label == "auto":
                 selected_label = "auto"
-                records: List[str] = []
+                records: list[str] = []
                 for dns_label, dns_servers in auto_raw_dns_resolvers:
                     records = resolve_aaaa_records(
                         hostname,
@@ -397,7 +416,7 @@ class ModelScopeDownloader:
                 "============================================================="
             )
 
-        def _get_raw_ipv6_session(hostname: str, addresses: List[str]) -> httpx.Client:
+        def _get_raw_ipv6_session(hostname: str, addresses: list[str]) -> httpx.Client:
             key = hostname.lower()
             with dns_lock:
                 cached = raw_session_cache.get(key)
@@ -425,14 +444,14 @@ class ModelScopeDownloader:
                     with lock:
                         overall_bar.update(int(item["size"]))
 
-        def _network_stack_from_family(family: Optional[int]) -> str:
+        def _network_stack_from_family(family: int | None) -> str:
             if family == socket.AF_INET6:
                 return "IPv6"
             if family == socket.AF_INET:
                 return "IPv4"
             return "unknown"
 
-        def _log_download_report(report: List[Dict[str, Any]]) -> None:
+        def _log_download_report(report: list[dict[str, Any]]) -> None:
             from rich import box
             from rich.console import Console
             from rich.table import Table
@@ -495,9 +514,16 @@ class ModelScopeDownloader:
         success = 0
         skipped = 0
         failed = 0
-        results: List[Dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
 
         root_dir = os.path.abspath(local_dir)
+        root = os.path.realpath(root_dir)
+        for item in files:
+            target = os.path.join(root_dir, item["path"])
+            if os.path.commonpath(
+                [root, os.path.realpath(target)]
+            ) != root or os.path.islink(target + ".part"):
+                raise ValueError("下载路径超出目标目录或临时文件为符号链接")
         os.makedirs(root_dir, exist_ok=True)
 
         # 进度条设置
@@ -517,7 +543,7 @@ class ModelScopeDownloader:
         sequential = workers <= 1
         lock = Lock()
 
-        def _download_one(item: PlanFile) -> Dict[str, Any]:
+        def _download_one(item: PlanFile) -> dict[str, Any]:
             rel_path = item["path"]  # 相对路径
             target = os.path.join(root_dir, rel_path)
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -527,8 +553,12 @@ class ModelScopeDownloader:
                 if skip_existing:
                     _mark_processed(item)
                     # 显示当前文件
-                    source = "raw_url" if item.get("raw_url") else "url"
-                    if item.get("raw_url"):
+                    source = (
+                        "raw_url"
+                        if item.get("raw_url") or item.get("refresh_raw")
+                        else "url"
+                    )
+                    if source == "raw_url":
                         expected_stack = "raw-direct" if allow_raw_direct else "IPv6"
                     else:
                         expected_stack = "IPv4/system"
@@ -563,6 +593,31 @@ class ModelScopeDownloader:
                     )
 
                 raw_url = item.get("raw_url")
+                if item.get("refresh_raw"):
+                    # Never send local credentials to a host chosen by a plan.
+                    origin = urlparse(item["url"])
+                    trusted = {
+                        os.environ.get("MODELSCOPE_ENDPOINT", "").rstrip("/"),
+                        "https://modelscope.cn",
+                        "https://www.modelscope.cn",
+                        "https://modelscope.ai",
+                        "https://www.modelscope.ai",
+                    }
+                    site = f"{origin.scheme}://{origin.netloc}"
+                    cookies = (
+                        HubApi(config=HubConfig(endpoint=site)).get_cookies()
+                        if site in trusted
+                        else None
+                    )
+                    raw_url = _resolve_raw_url(
+                        item["url"],
+                        cookies=cookies,
+                        headers={"Snapshot": "True"}
+                        if plan.get("repo_type") == "model"
+                        else None,
+                    )
+                    if not raw_url:
+                        raise ValueError("无法刷新下载直链，请检查凭据或重新生成计划")
                 is_raw = bool(raw_url)
                 if is_raw:
                     url = str(raw_url)
@@ -753,14 +808,15 @@ class ModelScopeDownloader:
                         os.remove(tmp_path)
                 except Exception:  # noqa: BLE001
                     pass
-                logger.error("失败: {} -> {}", rel_path, e)
+                error = type(e).__name__ if item.get("refresh_raw") else str(e)
+                logger.error("失败: {} -> {}", rel_path, error)
                 return {
                     "path": rel_path,
                     "status": "error",
                     "source": locals().get("source", "unknown"),
                     "expected_stack": locals().get("expected_stack", "unknown"),
                     "actual_stack": locals().get("actual_stack", "unknown"),
-                    "error": str(e),
+                    "error": error,
                 }
             finally:
                 if file_bar is not None:
@@ -796,11 +852,11 @@ class ModelScopeDownloader:
         return summary
 
     # 为测试保留的简单接口（不触发网络）
-    def get_model_info(self, model_id: str) -> Dict[str, Any]:
+    def get_model_info(self, model_id: str) -> dict[str, Any]:
         """返回简单的模型信息字典（占位实现）。"""
         return {"model_id": model_id, "status": "功能开发中"}
 
-    def list_available_models(self) -> List[str]:
+    def list_available_models(self) -> list[str]:
         """返回简单的模型列表示例（占位实现）。"""
         return []
 
@@ -809,10 +865,10 @@ class ModelScopeDownloader:
         *,
         repo_type: Literal["auto", "model", "dataset"] = "auto",
         repo_id: str,
-        output: Optional[str] = None,
-        token: Optional[str] = None,
-        allow_pattern: Optional[Union[str, List[str]]] = None,
-        ignore_pattern: Optional[Union[str, List[str]]] = None,
+        output: str | None = None,
+        token: str | None = None,
+        allow_pattern: str | list[str] | None = None,
+        ignore_pattern: str | list[str] | None = None,
     ) -> str:
         """
         生成下载计划文件（不包含本地根目录）。
@@ -832,11 +888,12 @@ class ModelScopeDownloader:
         if repo_type not in {"auto", "model", "dataset"}:
             raise ValueError("repo_type 仅支持 'auto'、'model' 或 'dataset'")
 
+        repo_id = repository_id(repo_id)
         config = HubConfig(token=token)
         api = HubApi(config=config)
         if repo_type == "auto":
-            matches: Dict[Literal["model", "dataset"], str] = {}
-            candidates: List[Literal["model", "dataset"]] = ["model", "dataset"]
+            matches: dict[Literal["model", "dataset"], str] = {}
+            candidates: list[Literal["model", "dataset"]] = ["model", "dataset"]
             for candidate in candidates:
                 try:
                     candidate_endpoint = api.resolve_endpoint_for_read(
@@ -856,7 +913,7 @@ class ModelScopeDownloader:
                 )
             if len(matches) > 1:
                 raise ValueError(
-                    f"仓库 {repo_id} 同时存在 model 和 dataset 类型，请使用 plan model <repo_id> 或 plan dataset <repo_id> 指定类型"
+                    f"仓库 {repo_id} 同时存在 model 和 dataset 类型，请使用 plan download model <repo_id> 或 plan download dataset <repo_id> 指定类型"
                 )
             repo_type, endpoint = next(iter(matches.items()))
             logger.info("自动识别仓库类型: {} ({})", repo_type, repo_id)
@@ -874,14 +931,14 @@ class ModelScopeDownloader:
 
         # 归一化模式并过滤
         def _normalize_patterns(
-            patterns: Optional[Union[str, List[str]]],
-        ) -> Optional[List[str]]:
+            patterns: str | list[str] | None,
+        ) -> list[str] | None:
             if patterns is None:
                 return None
             if isinstance(patterns, str):
                 patterns = [p.strip() for p in patterns.split(",") if p.strip()]
             # 展平嵌套
-            flat: List[str] = []
+            flat: list[str] = []
             for p in patterns:
                 if isinstance(p, str):
                     flat.append(p)
@@ -894,7 +951,7 @@ class ModelScopeDownloader:
         allow_patterns = _normalize_patterns(allow_pattern)
         ignore_patterns = _normalize_patterns(ignore_pattern)
 
-        filtered_files: List[FileInfo] = []
+        filtered_files: list[FileInfo] = []
         for f in repo_files:
             if f.is_dir:
                 continue
@@ -912,40 +969,15 @@ class ModelScopeDownloader:
             filtered_files.append(f)
         logger.info(f"过滤后剩余 {len(filtered_files)} 个文件条目")
 
-        # 解析重定向，获得可用的 raw_url（不下载，仅做跳转探测）
-        def _resolve_raw_url(
-            u: str,
-            *,
-            headers: Optional[Dict[str, str]] = None,
-            cookies: Optional[CookieJar] = None,
-        ) -> Optional[str]:
-            try:
-                # 允许重定向，拿最终的 URL；使用 stream 避免下载主体
-                with httpx.Client(follow_redirects=True) as _tmp_client:
-                    with _tmp_client.stream(
-                        "GET",
-                        u,
-                        timeout=10,
-                        headers=headers,
-                        cookies=cookies,
-                    ) as r:
-                        r.raise_for_status()
-                        # 存在重定向历史并且最终 URL 与原始不同，则视为直链
-                        if r.history and str(r.url) != u:
-                            return str(r.url)
-            except Exception:
-                return None
-            return None
-
         # 生成计划条目（使用相对路径）
-        plan_files: List[PlanFile] = []
+        plan_files: list[PlanFile] = []
         for f in tqdm(filtered_files, desc="生成计划"):
             remote_path = f.path
             # HubApi 尚无顶层 URL 构造方法，复用其 legacy 客户端的 URL 编码。
             url = api.legacy.get_download_url(
                 repo_id, repo_type, remote_path, revision=revision
             )
-            rel_path = os.path.normpath(remote_path)
+            rel_path = remote_path
             # 传入 headers/cookies 以获得与 API 一致的跳转行为
             raw = _resolve_raw_url(url, headers=headers, cookies=cookies)
             file_size = f.size
@@ -961,7 +993,11 @@ class ModelScopeDownloader:
             if sha:
                 entry["sha256"] = sha
             if raw:
-                entry["raw_url"] = raw
+                if urlparse(raw).query:
+                    entry["refresh_raw"] = True
+                    entry["raw_host"] = urlparse(raw).hostname or ""
+                else:
+                    entry["raw_url"] = raw
             plan_files.append(entry)
 
         # 写入计划文件（无 local_dir/root_dir）
@@ -973,8 +1009,14 @@ class ModelScopeDownloader:
             "file_count": len(plan_files),
             "files": plan_files,
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "version": 1,
+            "schema_version": 1,
+            "kind": "download",
+            "source": f"ms://{repo_id}",
         }
+
+        plan_files.sort(key=lambda entry: entry["path"])
+        validate_files(plan)
+        plan["plan_id"] = plan_id(plan)
 
         # 计算默认输出路径：repo_type__<repo_id替换为__>.json（不创建子目录）
         if not output:

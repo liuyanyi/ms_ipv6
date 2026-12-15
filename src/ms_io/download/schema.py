@@ -1,12 +1,12 @@
-"""Typed schema for plan JSON files used by ms_ipv6.
+"""Typed schema for plan JSON files used by ms_io.
 
 These types help document and validate the structure of the generated plan
 and the plan consumed during downloads.
 """
 
-from typing import List
+from typing import Literal
 
-from typing_extensions import Literal, NotRequired, TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 
 class PlanFile(TypedDict):
@@ -22,6 +22,8 @@ class PlanFile(TypedDict):
     # Optional file size in human-readable format (if known)
     size_human: NotRequired[str]
     # Optional raw CDN URL resolved via redirect (useful for IPv6-only downloads)
+    raw_host: NotRequired[str]
+    refresh_raw: NotRequired[bool]
     raw_url: NotRequired[str]
     # Optional SHA-256 checksum for integrity verification
     sha256: NotRequired[str]
@@ -35,6 +37,9 @@ class Plan(TypedDict):
     endpoint: str
     revision: str
     file_count: int
-    files: List[PlanFile]
+    files: list[PlanFile]
     created_at: str
-    version: int
+    schema_version: int
+    kind: Literal["download"]
+    source: str
+    plan_id: NotRequired[str]
