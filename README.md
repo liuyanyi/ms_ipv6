@@ -10,6 +10,8 @@
 
 版本变化见 [更新日志](CHANGELOG.md)。
 
+> **开发设计**　[ModelScope IO 命令与计划](docs/modelscope-io.md) · [仓库同步与恢复](docs/sync.md)。下文仍为已发布的 `ms-ipv6` 用法，`ms-io` 命令尚未实现。
+
 ## 安装
 
 需要 **Python 3.10+**。在仓库根目录执行：
