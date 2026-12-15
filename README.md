@@ -10,7 +10,7 @@
 
 版本变化见 [更新日志](CHANGELOG.md)。
 
-> **开发设计**　[ModelScope IO 命令与计划](docs/modelscope-io.md) · [仓库同步与恢复](docs/sync.md)。本分支已迁移下载功能，仓库同步仍处于设计阶段。
+> [开发交接](docs/handoff.md) · [ModelScope IO 命令与计划](docs/modelscope-io.md) · [仓库同步与恢复](docs/sync.md)。本分支已迁移下载功能，仓库同步仍处于设计阶段。
 
 ## 安装
 
