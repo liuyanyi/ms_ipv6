@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ms-io"
 version = "0.4.0"
-description = "ModelScope IO: plan-based downloads with IPv6 support"
+description = "ModelScope IO: plan-based IPv6 downloads and Hugging Face model sync"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
