@@ -1,0 +1,4 @@
+include docs/*.md
+include tests/*.py
+global-exclude .env .env.*
+prune .ms-io

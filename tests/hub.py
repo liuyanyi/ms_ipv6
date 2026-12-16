@@ -1,0 +1,215 @@
+"""Small in-memory protocol peer for tests. Only HTTP requests cross the boundary."""
+
+import base64
+import hashlib
+import json
+
+import httpx
+
+from ms_io.sync.hf import HuggingFace
+from ms_io.sync.ms import ModelScope
+
+SOURCE = "hf://test/model"
+TARGET = "ms://test/copy"
+SOURCE_SHA = "a" * 40
+
+
+def sha(data: bytes) -> str:
+    """Return the digest of actual bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+class Hub:
+    """Independent Git-like snapshots with changesets, LFS storage and failure injection."""
+
+    def __init__(self):
+        self.requests = []
+        self.blobs = {}
+        self.history = {}
+        self.hf = {
+            SOURCE_SHA: {
+                "a.bin": b"abc",
+                "same.bin": b"abc",
+                "LICENSE": b"line\r\n",
+                "empty.txt": b"",
+            }
+        }
+        self.ref = SOURCE_SHA
+        self.visibility = 1
+        self.exists = True
+        self.commits = []
+        self.update({})
+        self.fail = None
+        self.lose = set()
+        self.normalize = False
+        self.unauthorized = False
+        self.no_digest = set()
+
+    def update(self, changes: dict) -> None:
+        """Simulate another writer with an immutable new commit."""
+        data = self.history[self.head].copy() if self.history else {}
+        self.head = f"{len(self.history) + 1:040x}"
+        for path, value in changes.items():
+            if value is None:
+                del data[path]
+            else:
+                data[path] = (value, self.head, False)
+        self.history[self.head] = data
+
+    def files(self) -> dict:
+        """Read the visible target tree without redirects or stale caches."""
+        return {k: v[0] for k, v in self.history[self.head].items()}
+
+    def connect(self, client: httpx.Client) -> tuple[HuggingFace, ModelScope]:
+        """Bind the provider clients to the mocked HTTP peer."""
+        return HuggingFace(client, SOURCE), ModelScope(client, TARGET)
+
+    def __call__(self, r: httpx.Request) -> httpx.Response:
+        self.requests.append(r)
+        path = r.url.path
+        params = r.url.params
+        if self.fail:
+            response = self.fail(r)
+            if response is not None:
+                return response
+        if r.url.host == "hf.test":
+            assert r.headers["authorization"] == "Bearer hf-secret"
+            assert "cookie" not in r.headers
+            assert r.method == "GET"
+            if path.startswith("/api/models/test/model/tree/"):
+                commit = path.split("/")[-1]
+                rows = []
+                for name, data in self.hf[commit].items():
+                    f = {
+                        "path": name,
+                        "size": len(data),
+                        "oid": "b" * 40,
+                        "type": "file",
+                    }
+                    if name.endswith(".bin"):
+                        f["lfs"] = {"oid": sha(data), "size": len(data)}
+                        f["xetHash"] = "c" * 64
+                    rows.append(f)
+                return httpx.Response(200, json=rows)
+            if path.startswith("/test/model/resolve/"):
+                _, _, _, _, commit, name = path.split("/", 5)
+                return httpx.Response(
+                    200,
+                    content=self.hf[commit][name],
+                    headers={"x-repo-commit": commit},
+                )
+            assert path.startswith("/api/models/test/model")
+            return httpx.Response(
+                200,
+                json={
+                    "sha": self.ref,
+                    "siblings": [{"rfilename": p} for p in self.hf[self.ref]],
+                },
+            )
+        if r.url.host == "upload.test":
+            assert "cookie" not in r.headers and "authorization" not in r.headers
+            assert r.method == "PUT"
+            assert int(r.headers["content-length"]) == len(r.content)
+            assert "transfer-encoding" not in r.headers
+            self.blobs[path[1:]] = r.content
+            return httpx.Response(200)
+        assert r.url.host == "ms.test"
+        assert r.headers["cookie"] == "m_session_id=ms-secret"
+        assert r.headers["authorization"] == "Bearer ms-secret"
+        if self.unauthorized:
+            return httpx.Response(403, json={"Message": "private-secret"})
+        if path == "/api/v1/models":
+            assert r.method == "POST" and not self.exists
+            body = json.loads(r.content)
+            assert body == {
+                "Path": "test",
+                "Name": "copy",
+                "Visibility": 1,
+                "License": "Apache-2.0",
+            }
+            self.exists = True
+            return httpx.Response(200, json={"Success": True})
+        if not self.exists:
+            return httpx.Response(404, json={"Code": 10010205001, "Success": False})
+        if path.endswith("/revisions"):
+            data = {
+                "RevisionMap": {
+                    "Branches": [{"Revision": "master", "Sha": self.head}],
+                    "Tags": [{"Revision": "v0", "Sha": self.head}],
+                }
+            }
+        elif path.endswith("/repo/files"):
+            assert params["Recursive"] == "False"
+            root = params.get("Root", "")
+            prefix = root + "/" if root else ""
+            listing = {}
+            for name, (value, changed, lfs) in self.history[params["Revision"]].items():
+                if not name.startswith(prefix):
+                    continue
+                relative = name[len(prefix) :]
+                if "/" in relative:
+                    folder = prefix + relative.split("/")[0]
+                    listing[folder] = {"Path": folder, "Type": "tree"}
+                else:
+                    listing[name] = {
+                        "Path": name,
+                        "Type": "blob",
+                        "Size": len(value),
+                        "IsLFS": lfs,
+                        "Revision": changed,
+                        "Sha256": None if name in self.no_digest else sha(value),
+                    }
+            data = {
+                "Files": list(listing.values()),
+                "LatestCommitter": {"ShortId": params["Revision"][:8]},
+            }
+        elif path.endswith("/repo"):
+            return httpx.Response(
+                200, content=self.history[params["Revision"]][params["FilePath"]][0]
+            )
+        elif path.endswith("/info/lfs/objects/batch"):
+            assert r.method == "POST"
+            obj = json.loads(r.content)["objects"][0]
+            if obj["oid"] not in self.blobs:
+                obj["actions"] = {
+                    "upload": {
+                        "href": "https://upload.test/"
+                        + obj["oid"]
+                        + "?token=signed-secret"
+                    }
+                }
+            data = {"objects": [obj]}
+        elif path.endswith("/commit/master"):
+            assert r.method == "POST"
+            payload = json.loads(r.content)
+            label = payload["commit_message"].split(" ")[1]
+            self.commits.append(payload)
+            self.update({})
+            tree = self.history[self.head]
+            for action in payload["actions"]:
+                name = action["path"]
+                assert (name in tree) == (action["action"] != "create"), name
+                if action["action"] == "delete":
+                    del tree[name]
+                    continue
+                lfs = action["type"] == "lfs"
+                if lfs:
+                    raw = self.blobs[action["sha256"]]
+                else:
+                    assert action["encoding"] == "base64"
+                    raw = base64.b64decode(action["content"], validate=True)
+                assert len(raw) == action["size"]
+                if self.normalize:
+                    raw = raw.replace(b"\r\n", b"\n")
+                tree[name] = (raw, self.head, lfs)
+            if label in self.lose:
+                raise httpx.ReadTimeout("signed-secret")
+            data = {"CommitId": self.head}
+        else:
+            assert path.startswith("/api/v1/models/test/")
+            data = {
+                "Visibility": self.visibility,
+                "Revision": "master",
+                "IsAccessible": True,
+            }
+        return httpx.Response(200, json={"Success": True, "Code": 200, "Data": data})

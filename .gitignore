@@ -46,6 +46,8 @@ coverage.xml
 
 # Virtual environments
 .env
+.env.*
+!.env.example
 .venv
 env/
 venv/
@@ -79,6 +81,8 @@ tmp/
 model__*.json
 dataset__*.json
 *_msv6.json
+sync__*.json
+.ms-io/
 
 # Archives and test files
 *.zip
