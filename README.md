@@ -1,16 +1,17 @@
 # ModelScope IO
 
-面向 Windows 和 Linux 的 ModelScope 下载助手。先生成下载计划，再按计划下载；CDN 直链默认强制走 IPv6，其余文件使用普通 IPv4 下载路径。
+面向 Windows 和 Linux 的 ModelScope 下载和模型同步工具。先生成 JSON 计划，审阅后再执行。下载时 CDN 直链默认强制走 IPv6，其余文件使用普通 IPv4 下载路径。
 
 - 自动识别模型和数据集，也可手动指定类型。
 - 使用轻量 `modelscope-hub` 客户端，无需安装完整 ModelScope SDK。
 - 支持文件通配过滤、并发下载、已有文件跳过和覆盖。
 - 提供 raw 域名 AAAA 解析测试与连接日志。
 - 文件元数据可用时，下载完成后校验大小和 SHA-256。
+- 实验性支持 Hugging Face → ModelScope 模型同步，固定源提交，提供只读核验和显式中断恢复。
 
 版本变化见 [更新日志](CHANGELOG.md)。
 
-> [开发交接](docs/handoff.md) · [ModelScope IO 命令与计划](docs/modelscope-io.md) · [仓库同步与恢复](docs/sync.md)。本分支已迁移下载功能，仓库同步仍处于设计阶段。
+> [开发交接](docs/handoff.md) · [命令与计划](docs/modelscope-io.md) · [仓库同步与恢复](docs/sync.md) · [S0 协议实验](docs/s0.md) · [S6 跨机与性能测试](docs/s6.md)。HTTP 发布仍要求单写者。中断后先核对完整对象，未完成文件从头重传。
 
 ## 安装
 
@@ -46,6 +47,36 @@ ms-io apply dataset__tencent-community__CL-bench.json --local-dir ./downloads/CL
 ```
 
 计划默认命名为 `{repo_type}__{repo_id}.json`，仓库 ID 中的 `/` 替换为 `__`。也可通过 `--output` 指定输出文件。
+
+## HF → ModelScope 同步（实验性）
+
+只支持模型仓库。下面的公开仓示例只读取目录、摘要和小文件，不执行发布。使用 `--hash-budget 0` 可关闭非空文件的补算读取，缺少可信摘要的路径会阻止执行。
+
+```bash
+ms-io plan sync hf://Qwen/Qwen3-0.6B ms://Qwen/Qwen3-0.6B --allow-pattern config.json --allow-pattern model.safetensors --hash-budget 1024 -o sync__review.json
+ms-io show sync__review.json
+ms-io status sync__review.json
+ms-io verify sync__review.json --hash-budget 0
+```
+
+写入时将目标换成**自己管理的独立私有测试仓**，生成新计划。以下示例的目标 URI 是占位符。同步从环境读取 `MODELSCOPE_API_TOKEN` 和可选 `HF_TOKEN` 或 `HUGGINGFACE_API_TOKEN`。在 Git 工作区复制 `.env.example` 为 `.env`，仅在副本中填写令牌，通过 uv 显式加载。不要提交令牌、真实计划或实验回执。
+
+```bash
+uv run --no-sync --env-file .env ms-io plan sync hf://Qwen/Qwen3-0.6B ms://my-org/isolated-test --revision c1899de289a04d12100db370d81485cdf75e47ca --target-revision master --allow-pattern config.json --allow-pattern LICENSE -o sync__test.json
+ms-io show sync__test.json
+uv run --no-sync --env-file .env ms-io apply sync__test.json --single-writer --workers 1 --transfer-budget 12069
+uv run --no-sync --env-file .env ms-io verify sync__test.json
+```
+
+审阅时关注 `CONFLICT`、`BLOCKED`、`EXTRA` 和 `upload_upper_bytes`。计划不上传、不建仓、不协商 LFS。实际流量还包括提交编码、元数据、补算与重试。即使所有模型文件都能跳过，首次 apply 也会写入目标 `.sync/`。额外文件会保留并导致严格核验失败。分批、创建私有仓和覆盖指定冲突的操作见[同步命令](docs/modelscope-io.md)。
+
+**同一目标分支同时只允许一个发布进程。** `--single-writer` 表示已确认没有其他进程或人员写这个分支。一个进程可以用 `--workers 4` 并行传文件。中断后按原计划进行[文件级续传](docs/sync.md#文件级续传)，已提交的批次先核对，完整上传的对象确认可用后复用，未传完的文件从头重传。
+
+示例中两份文件合计 12,069 字节。`--transfer-budget` 限制本次 apply 为传输读取的源文件字节，每次尝试前按文件大小预留，包含内联文件和重试。设为 0 可只尝试复用、跳过或发布空文件，仍可能写入锁和提交。预算不足时先查看 status。摘要补算由 `--hash-budget` 单独控制。
+
+若需创建私有仓，规划时加 `--create-private --license Apache-2.0`，许可须与所选源匹配。站点可能自动创建 README.md 和 .gitattributes。此时首次 apply 会停止，应以实际仓库重新规划，去掉建仓选项。
+
+在中国站私有仓实测时，LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。部分 LFS 路径会触发平台向 .gitattributes 追加规则。默认遇到范围外变化即停止。确需接受时，规划时排除该文件并显式使用 `--allow-lfs-attributes`。仅允许本批 LFS 路径的精确追加，详见[实测记录](docs/s0.md)。普通文本可能被平台转换换行，严格核验仍以源原始字节为准。
 
 ## 从 ms-ipv6 迁移
 
@@ -167,6 +198,7 @@ ms-io --version
 uv sync --extra dev --locked
 uv run --no-sync ruff check src tests
 uv run --no-sync ruff format --check src tests
+uv run --no-sync mypy src
 uv run --no-sync pytest -q -k "not test_ipv6_connection"
 ```
 
@@ -176,7 +208,7 @@ uv run --no-sync pytest -q -k "not test_ipv6_connection"
 uv run --no-sync pytest -q
 ```
 
-测试按独立行为选取代表性用例，覆盖计划生成、仓库识别、过滤、下载、DNS 和 CLI 错误处理。
+离线测试包含下载、DNS、同步规划、模拟双端服务、限流、并发传输、进程中断及严格核验。真实站点验证与离线测试分开进行。
 
 GitHub Actions 仅在推送 `v*` 标签或手动运行发布工作流时执行 Windows/Linux × Python 3.10/3.12 检查。所有检查通过后才会构建并发布到 PyPI，任一组失败都会阻止发布。普通提交和 PR 不触发 CI；发布检查不依赖公网 IPv6 连通性。
 
