@@ -1,13 +1,13 @@
 """Shared validation for download plan creation, inspection and execution."""
 
-import hashlib
-import json
 import os
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlsplit
 
 from loguru import logger
 
+from ..plans import digest, read_plan
 from .schema import Plan
 
 
@@ -32,17 +32,7 @@ def plan_id(plan: Plan) -> str:
         for k, v in plan.items()
         if k not in {"plan_id", "created_at", "file_count"}
     }
-    data = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(data.encode()).hexdigest()
-
-
-def _unique_keys(pairs: list[tuple]) -> dict:
-    obj = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"计划含重复字段 {key}")
-        obj[key] = value
-    return obj
+    return digest(fields)
 
 
 def validate_files(plan: Plan) -> None:
@@ -86,12 +76,13 @@ def validate_files(plan: Plan) -> None:
 
 
 def load_plan(path: str) -> Plan:
-    with open(path, encoding="utf-8") as stream:
-        plan = json.load(stream, object_pairs_hook=_unique_keys)
-    if not isinstance(plan, dict):
-        raise ValueError("计划必须为 JSON 对象")
+    plan = cast(Plan, read_plan(path))
     if any(k in plan for k in ("schema_version", "kind", "plan_id")):
-        if plan.get("kind") != "download" or plan.get("schema_version") != 1:
+        if (
+            plan.get("kind") != "download"
+            or type(plan.get("schema_version")) is not int
+            or plan.get("schema_version") != 1
+        ):
             raise ValueError("不支持的计划类型或版本")
         if plan.get("plan_id") != plan_id(plan):
             raise ValueError("计划摘要不匹配，请重新生成")

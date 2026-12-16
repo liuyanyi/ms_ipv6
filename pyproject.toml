@@ -38,6 +38,7 @@ dev = [
     "mypy>=0.900",
     "build>=0.10.0",
     "twine>=4.0.0",
+    "types-tqdm>=4.70.0.20261204",
 ]
 
 [project.scripts]

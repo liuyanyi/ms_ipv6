@@ -3,11 +3,11 @@ Core functionality for ModelScope downloads
 """
 
 # 标准库
-import fnmatch
 import hashlib
 import json
 import os
 import socket
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
@@ -20,6 +20,7 @@ from loguru import logger
 from modelscope_hub import FileInfo, HubApi, HubConfig, NotExistError
 from tqdm import tqdm
 
+from ..plans import patterns, selected
 from ..utils import (
     create_forced_ipv6_session,
     create_ipv4_session,
@@ -86,29 +87,26 @@ class ModelScopeDownloader:
         # 用于去重相邻的连接日志
         self._last_conn_log: tuple | None = None
 
-        # 确保缓存目录存在
-        os.makedirs(self.cache_dir, exist_ok=True)
-
         # 会话改为按需在下载阶段创建：此处放置一个懒加载代理，保证属性存在但不立刻构建实际 session
         class _LazySession:
-            def __init__(self, factory):
+            def __init__(self, factory: Callable[[], httpx.Client]) -> None:
                 self._factory = factory
-                self._real = None
+                self._real: httpx.Client | None = None
 
             @property
             def materialized(self) -> bool:
                 return self._real is not None
 
-            def ensure(self):
+            def ensure(self) -> httpx.Client:
                 if self._real is None:
                     self._real = self._factory()
                 return self._real
 
-            def __getattr__(self, name: str):
+            def __getattr__(self, name: str) -> Any:
                 return getattr(self.ensure(), name)
 
-        def _log_family(sock, peer):
-            fam = getattr(sock, "family", None)
+        def _log_family(sock: socket.socket, peer: tuple[Any, ...]) -> None:
+            fam = sock.family
             fam_str = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"}.get(
                 fam, str(fam)
             )
@@ -120,7 +118,7 @@ class ModelScopeDownloader:
 
         self._log_family = _log_family
 
-        def _factory():
+        def _factory() -> httpx.Client:
             if self.use_ipv6:
                 sess = create_ipv6_session(
                     on_connect=self._log_family, record_last=True
@@ -138,9 +136,9 @@ class ModelScopeDownloader:
                 logger.info("使用标准会话进行网络请求")
             return sess
 
-        self._session = _LazySession(_factory)
+        self._session: _LazySession | httpx.Client = _LazySession(_factory)
 
-    def _ensure_session(self):
+    def _ensure_session(self) -> None:
         # 若是懒加载代理，则进行实体化
         if hasattr(self._session, "ensure"):
             self._session.ensure()  # type: ignore[union-attr]
@@ -294,20 +292,20 @@ class ModelScopeDownloader:
             status = str(row["status"])
             if status == "v6":
                 status_text = Text("有IPv6", style="bold green")
-                addresses = "\n".join(row["addresses"])
+                address_text = "\n".join(row["addresses"])
             elif status == "no-v6":
                 status_text = Text("无IPv6", style="bold red")
-                addresses = "-"
+                address_text = "-"
             else:
                 status_text = Text("错误", style="bold red")
-                addresses = str(row.get("error", ""))
+                address_text = str(row.get("error", ""))
             table.add_row(
                 str(len(table.rows) + 1),
                 status_text,
                 str(row["host"]),
                 str(row["file_count"]),
                 str(row["dns"]),
-                addresses,
+                address_text,
             )
 
         console = Console(highlight=False)
@@ -364,12 +362,12 @@ class ModelScopeDownloader:
         files = plan["files"]
 
         # 根据大小从小到大排序；未知大小（None 或缺失）排后
-        def _size_key(f: PlanFile):
+        def _size_key(f: PlanFile) -> tuple[int, int, str]:
             size_val = f.get("size")
             has_size = isinstance(size_val, int)
             return (
                 0 if has_size else 1,
-                size_val if has_size else 0,
+                size_val if isinstance(size_val, int) else 0,
                 f.get("path", ""),
             )
 
@@ -929,27 +927,7 @@ class ModelScopeDownloader:
         )
         logger.info(f"获取到 {len(repo_files)} 个文件条目")
 
-        # 归一化模式并过滤
-        def _normalize_patterns(
-            patterns: str | list[str] | None,
-        ) -> list[str] | None:
-            if patterns is None:
-                return None
-            if isinstance(patterns, str):
-                patterns = [p.strip() for p in patterns.split(",") if p.strip()]
-            # 展平嵌套
-            flat: list[str] = []
-            for p in patterns:
-                if isinstance(p, str):
-                    flat.append(p)
-                else:
-                    # 忽略非字符串
-                    continue
-            # 目录模式以/结尾时自动匹配其下所有
-            return [item if not item.endswith("/") else item + "*" for item in flat]
-
-        allow_patterns = _normalize_patterns(allow_pattern)
-        ignore_patterns = _normalize_patterns(ignore_pattern)
+        scope = {"allow": patterns(allow_pattern), "ignore": patterns(ignore_pattern)}
 
         filtered_files: list[FileInfo] = []
         for f in repo_files:
@@ -958,13 +936,7 @@ class ModelScopeDownloader:
             path = f.path
             if not path:
                 continue
-            if ignore_patterns and any(
-                fnmatch.fnmatchcase(path, pat) for pat in ignore_patterns
-            ):
-                continue
-            if allow_patterns and not any(
-                fnmatch.fnmatchcase(path, pat) for pat in allow_patterns
-            ):
+            if not selected(path, scope):
                 continue
             filtered_files.append(f)
         logger.info(f"过滤后剩余 {len(filtered_files)} 个文件条目")

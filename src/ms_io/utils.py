@@ -156,7 +156,7 @@ def expand_raw_dns_resolvers(
                             seen.add(label)
                 continue
             if key == "system":
-                entry = ("system", [])
+                entry: tuple[str, list[str]] = ("system", [])
                 if entry[0] not in seen:
                     resolvers.append(entry)
                     seen.add(entry[0])
@@ -389,7 +389,7 @@ class _ConnectionLoggingNetworkBackend(httpcore.NetworkBackend):
         port: int,
         timeout: float | None = None,
         local_address: str | None = None,
-        socket_options: list | None = None,
+        socket_options: Iterable[Any] | None = None,
     ) -> httpcore.NetworkStream:
         """连接TCP并记录连接信息"""
         mapped_addresses = self._host_address_map.get(host.lower(), [])
@@ -446,15 +446,18 @@ class _ConnectionLoggingNetworkBackend(httpcore.NetworkBackend):
                         self._parent_transport.last_sockaddr = sockaddr
 
                     # 触发回调
-                    if self._on_connect is not None:
+                    if self._on_connect is not None and sockaddr is not None:
                         try:
                             self._on_connect(sock, sockaddr)
                         except Exception as cb_err:
                             logger.debug("on_connect callback raised: %r", cb_err)
 
                     # 记录日志
-                    fam_str = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"}.get(
-                        family, str(family)
+                    families = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"}
+                    fam_str = (
+                        families.get(family, str(family))
+                        if family is not None
+                        else "None"
                     )
                     logger.debug(
                         "connection established: host={} port={} family={} peer={}",
@@ -474,7 +477,7 @@ class _ConnectionLoggingNetworkBackend(httpcore.NetworkBackend):
         self,
         path: str,
         timeout: float | None = None,
-        socket_options: list | None = None,
+        socket_options: Iterable[Any] | None = None,
     ) -> httpcore.NetworkStream:
         return self._backend.connect_unix_socket(path, timeout, socket_options)
 
@@ -508,7 +511,7 @@ class IPv6OnlyHTTPTransport(httpx.HTTPTransport):
         self.last_sockaddr: tuple[Any, ...] | None = None
 
         # httpx 提示使用 IPv6：通过 local_address 参数
-        super().__init__(*args, local_address="::", **kwargs)
+        super().__init__(*args, **dict(local_address="::", **kwargs))
 
         # 替换连接池以使用自定义网络后端
         _replace_pool_with_logging_backend(self, on_connect, record_last)
@@ -539,7 +542,7 @@ class IPv4OnlyHTTPTransport(httpx.HTTPTransport):
         self.last_socket_family: int | None = None
         self.last_sockaddr: tuple[Any, ...] | None = None
 
-        super().__init__(*args, local_address="0.0.0.0", **kwargs)
+        super().__init__(*args, **dict(local_address="0.0.0.0", **kwargs))
 
         # 替换连接池以使用自定义网络后端
         _replace_pool_with_logging_backend(self, on_connect, record_last)
@@ -588,7 +591,7 @@ class ForcedIPv6HTTPTransport(httpx.HTTPTransport):
         self.last_socket_family: int | None = None
         self.last_sockaddr: tuple[Any, ...] | None = None
 
-        super().__init__(*args, local_address="::", **kwargs)
+        super().__init__(*args, **dict(local_address="::", **kwargs))
         _replace_pool_with_logging_backend(
             self,
             on_connect,
