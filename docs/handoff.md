@@ -22,6 +22,8 @@
 
 `e1d53f8` 将 MS 中国站的分支查询切换到 [Git 引用读取](../src/ms_io/sync/git_refs.py)，`23da3bc` 调整轮询和计时，复用上个快照中内容一致的状态和清单。CLI 参数和计划格式不变。中国站需要能访问同站的 `.git/info/refs`，无需安装 Git。其他站点仍使用 REST 分支列表。
 
+`ccc2789` 支持[合并小批次与建锁提交](sync.md#提交次数)，并单列提交次数、启动、提交前检查、核验与最后检查耗时。`a831a36` 根据已确认提交的固定目录核对控制文件大小和 SHA-256，缺少证据、内容不同或丢失提交回包时回读。CLI 参数、计划 v2 和远端控制文件格式不变。
+
 | 任务 | 规划 | 执行 |
 |---|---|---|
 | 下载 | `ms-io download plan ms://owner/repo -o model__example.json` | `ms-io download model__example.json --local-dir ./models` |
@@ -30,7 +32,7 @@
 ## 接手中断的同步
 
 1. 保留原计划，在接手机器上单独配置凭据。用 `ms-io show sync__test.json` 核对目标分支和计划 ID，再用 `ms-io sync status sync__test.json` 核对文件和锁。缺失、多出、内容不同或无法核验时返回 2，仍可从报告读取锁和已提交批次。
-2. 若 `verified=true`、`baseline_recorded=true` 且 `lock=null`，本计划已成功完成。文件全部一致时也可能尚未解锁。若锁属于其他计划或无法确认锁的有效性，先查明原因。
+2. 若 `verified=true`、`baseline_recorded=true` 且 `lock=null`，本计划已成功完成。文件全部一致时也可能尚未解锁。小批次在首个写请求前中断时，确认旧进程已停、仍在计划起点且无锁，直接重跑原计划。提交结果不明、锁属于其他计划或无法确认锁的有效性时，先查明原因。
 3. 若 `lock.matches_plan=true`，确认旧进程已停止，再选择恢复或终止。继续传输用 `ms-io sync sync__test.json --resume --workers 4`。若有流量限制，按剩余额度重新指定 `--transfer-budget`。恢复会自动核验并在通过后记录成功基线和解锁。
 4. 决定终止时用 `ms-io sync sync__test.json --abort`。只删除本计划的锁，保留已提交文件和上次成功基线。解锁会改变分支头，下一位写者须重新规划。无锁时恢复和终止都会被拒绝。两种操作均可附加 `--run-id RUN_ID`，要求锁持有者仍为已核对的 `lock.run_id`。
 
@@ -71,7 +73,7 @@ uv run --no-sync mypy src
 uv run --no-sync pytest -q -k "not test_ipv6_connection"
 ```
 
-2026-12-17，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 160 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Windows Python 3.12 另通过公网 IPv6 用例。Ruff 检查、格式和 mypy 全包检查通过。
+2026-12-17，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 172 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Windows Python 3.12 另通过公网 IPv6 用例。Ruff 检查、格式和 mypy 全包检查通过。
 
 从隔离的源码副本离线构建 wheel 与源码包，均通过 `twine check --strict`。解包后的 wheel 可运行 8 个 CLI 帮助入口和 S0 探针帮助。已核对源码包中包含新增测试和交接文档，两个包均未包含环境文件或私有回执。
 
@@ -79,7 +81,9 @@ uv run --no-sync pytest -q -k "not test_ipv6_connection"
 
 [HF 普通文件转 MS LFS](s0.md#hf-普通文件转-ms-lfs-的真实-put)首次同步 tokenizer.json，真实 PUT 一次，HTTP 200。请求体与 HF Git 对象、MS API 摘要、批次锁、成功清单和 131 字节 LFS 指针均核对通过。[第二份计划实测](s0.md#同一普通文件重新规划后的复用)从 HF 重读 214,715 字节，MS 确认已有对象后只提交引用，报告 `REFERENCE`，PUT 为 0。测试分支停在 `e517f1db42cb`，无锁，原计划重放零传输。
 
-[分支可见性对照](s0.md#分支可见性与轮询耗时)使用另一个独立分支。两轮均更新同一份 tokenizer.json，等待与对账由旧版 96.89 秒降至新版 10.33 秒。三次提交均首次查询即确认分支头已更新。最终提交 `051db691ec60`，无锁，主分支未变。排查慢同步时先看 `commit_stale_polls` 和[各段耗时](sync.md#核验与报告)，保留固定提交对账和写入前检查。
+[分支可见性对照](s0.md#分支可见性与轮询耗时)使用另一个独立分支。两轮均更新同一份 tokenizer.json，等待与对账由旧版 96.89 秒降至 10.33 秒。第 4 轮三次提交均首次查询即确认分支头已更新，总时长仍有 26.313 秒。
+
+[小文件提交合并实测](s0.md#小文件提交合并实测)在该分支上继续重新规划。合并建锁与内容提交后用时 14.063 秒，进一步按固定目录核对控制文件后用时 13.515 秒。两轮各提交两次，均从 HF 重读一次，PUT 为 0。独立回读锁和成功记录通过，最新提交 `4ef0cb69eb56`，无锁，主分支未变。排查慢同步时先看 `commit_count`、`commit_stale_polls` 和[各段耗时](sync.md#核验与报告)。实际 PUT 仍须先写锁，首个 PUT 前落锁及恢复在模拟服务上验证。
 
 模拟服务检查了实际 HTTP 请求。新计划重传普通文件，同一成功计划重放只读。256 份普通文件在第 255 份提交后中断，换客户端恢复只读取最后 1 份。另测了同大小异内容、锁内缺失和错误摘要、普通文件暂存后重试、缺少平台摘要和旧计划恢复。状态查询只向 MS 发 GET，文件有差异时仍输出锁信息。
 
