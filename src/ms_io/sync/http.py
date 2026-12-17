@@ -167,6 +167,7 @@ class Site:
         content: bytes | Iterable[bytes] | None = None,
         auth_site: str | None = None,
         credentials: dict[str, str] | None = None,
+        follow_redirects: bool = True,
     ) -> Iterator[httpx.Response]:
         """Strip site credentials across redirects. Never redirect a write."""
         try:
@@ -189,7 +190,8 @@ class Site:
                 )
                 try:
                     if (
-                        response.is_redirect
+                        follow_redirects
+                        and response.is_redirect
                         and method in ("GET", "HEAD")
                         and "location" in response.headers
                     ):

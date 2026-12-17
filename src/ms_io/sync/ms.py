@@ -10,6 +10,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from ..plans import canonical, parse_json
+from .git_refs import branch_tip
 from .http import RemoteError, Site, origin, unwrap
 from .model import (
     File,
@@ -24,6 +25,10 @@ from .model import (
 )
 
 DIRECTORY_LIMIT = 3000
+
+# Only the China site has been verified to serve fresh, authenticated Git refs.
+# Use the same source throughout planning, guarding, reconciliation and status.
+GIT_REF_SITES = frozenset({"https://modelscope.cn"})
 
 
 def _check_lfs_object(obj: dict, sha: str, size: int) -> None:
@@ -142,6 +147,17 @@ class ModelScope(Site):
             if branch is not None
             else info.get("DefaultBranch") or info.get("Revision")
         )
+        commit = (
+            branch_tip(self, self.repo, name)
+            if self.site in GIT_REF_SITES
+            else self._api_tip(name)
+        )
+        return Head(
+            name, {1: "private", 3: "internal", 5: "public"}[visibility], commit
+        )
+
+    def _api_tip(self, name: str) -> str:
+        """Resolve a branch on sites using the REST revision list."""
         refs = self._data(self.base + "/revisions").get("RevisionMap")
         branches = refs.get("Branches") if isinstance(refs, dict) else None
         if not isinstance(branches, list) or not all(
@@ -151,11 +167,7 @@ class ModelScope(Site):
         hits = [b for b in branches if b.get("Revision") == name]
         if len(hits) != 1:
             raise ValueError(f"无法唯一确定目标分支 {name}")
-        return Head(
-            name,
-            {1: "private", 3: "internal", 5: "public"}[visibility],
-            hex_id(hits[0].get("Sha"), 40),
-        )
+        return hex_id(hits[0].get("Sha"), 40)
 
     def tree(self, commit: str) -> Tree:
         """Walk from the root. Never probe an unlisted directory or accept a truncated page."""
