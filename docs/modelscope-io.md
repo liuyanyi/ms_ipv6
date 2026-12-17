@@ -46,7 +46,7 @@ URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径�
 | `show PLAN` | 离线审阅下载或同步计划，显示文件清单及统计。同步计划还会列出动作、冲突和流量估算 |
 | `download PLAN --local-dir DIR` | 只接受下载计划。下载到本地，默认跳过已有文件 |
 | `download test PLAN` | 只检查下载计划中的 raw 域名 AAAA 解析，不写文件。`--raw-dns` 可重复指定 |
-| `sync PLAN` | 只接受同步计划。无锁时校验目标并开始，有锁时停止。相同计划已成功时只读复核 |
+| `sync PLAN` | 只接受同步计划。无锁时校验目标并开始，有锁时停止。v2 新计划重传普通 Git 文件，只有 HF LFS 文件可跳过或复用。相同计划已成功时只读复核 |
 | `sync PLAN --resume` | 使用原计划接管匹配的锁，核对已提交批次后从剩余文件继续 |
 | `sync PLAN --abort` | 终止这次同步，只删除匹配的锁，保留模型文件和上次成功基线 |
 | `sync status PLAN` | 只读核对范围内的目标文件，输出差异、锁和成功基线状态。文件一致返回 0，有差异或证据不足返回 2 |
@@ -57,31 +57,27 @@ URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径�
 |---|---|
 | `-o FILE` | sync plan 必填。建议使用 Git 忽略的 `sync__*.json`。只执行可信来源的计划 |
 | `--allow-pattern`、`--ignore-pattern` | sync plan 可重复。区分大小写，目录模式以 `/` 结尾，排除优先 |
-| `--overwrite-path PATH` | sync plan 可重复。仅接受当前确认为冲突的精确路径，包含目标独立删除。缺少摘要时不能强制覆盖 |
+| `--overwrite-path PATH` | sync plan 可重复。仅接受冲突或首次接管时要求内容一致的精确路径，包含目标独立删除。MS 已有文件缺少 SHA-256 时不能强制覆盖 |
 | `--create-private --license ID` | sync plan 记录建仓授权和许可标识。只在带令牌且收到明确缺仓响应后规划新建。执行同步时复查并创建，若平台自动初始化了内容则停止并要求重新规划。已有仓不更改许可或权限 |
 | `--allow-lfs-attributes` | 仅限已有目标且 .gitattributes 在同步范围外。允许平台为本批 LFS 路径精确追加规则，默认关闭。原有内容变动、删除、通配规则或其他路径仍会阻断执行 |
 | `--allow-batches` | sync plan 授权超预算时按计划所列批次发布，中间版本可见。默认超过单次预算即报错 |
-| `--hash-budget BYTES` | `sync plan`、`sync`、`sync status` 每次调用默认 16 MiB。仅补算普通 Git 文件，小文件优先，规划时两端共用，执行时前置复查和最终核验共用。设为 0 可关闭非空文件的补算。预算不含正常同步传输、API 元数据或控制文件 |
-| `--transfer-budget BYTES` | 仅用于执行同步或恢复。按整文件预留本进程的模型传输读取量，包含内联、所有批次、所有 worker 和重试。默认沿用首轮计划上界和重试次数限制。设为 0 时，非空文件必须能跳过或复用。仍允许写锁、提交和核验 |
-| `--rehash` | 仅用于 `sync status`。对目标普通 Git 文件重新读取并计算 SHA-256，预算不足时报告 unverifiable。LFS 和存储类型未知的文件仍只使用平台摘要 |
+| `--transfer-budget BYTES` | 仅用于执行同步或恢复。按整文件预留本进程的源文件读取量，包含内联、所有批次、所有 worker 和重试。默认沿用首轮计划上界和重试次数限制。设为 0 时无法读取未提交的非空普通文件，HF LFS 文件可跳过或复用。仍允许写锁、提交和核验 |
 | `--workers N`、`--timeout SEC` | 同步默认 1 个传输线程，HTTP 超时默认 60 秒。下载默认 4 个线程 |
 | `--resume` | 确认旧进程已经停止后恢复。锁须与原计划和当前分支头匹配，成功接管后生成新的运行 ID |
-| `--abort` | 终止并解锁，随后须重新规划。与 `--resume` 互斥，不接受传输、核验预算或 worker 设置 |
+| `--abort` | 终止并解锁，随后须重新规划。与 `--resume` 互斥，不接受传输预算或 worker 设置 |
 | `--run-id RUN_ID` | 可选，仅与 `--resume` 或 `--abort` 一起使用。传入 `sync status` 中的 `lock.run_id`，若持有者已变则拒绝操作 |
 
 执行端从当前环境读取 `HF_ENDPOINT` 和 `MODELSCOPE_ENDPOINT`，默认分别为 `https://huggingface.co` 与 `https://modelscope.cn`。两端只接受可信 HTTPS 站点。令牌随各自站点请求发送。跨域 GET 和 HEAD 不自动转发凭据，PUT 与 POST 不跟随重定向。若服务要求向单独的上传站点发送 MS 令牌，须独立核实站点后在执行环境显式设置 `MODELSCOPE_LFS_ENDPOINT`，不得从计划或签名链接推断。中国站私有仓实测值为 `https://lfs.modelscope.cn`。该配置也限定 Git LFS 下载授权可用于哪个站点的 HEAD 请求。
 
 ### 文件核验与退出码
 
-`sync status` 只访问 MS，将目标分支当前快照与计划固定的 HF 源文件逐一对比。它不会刷新源版本、发布文件、解锁或推进成功基线。
+`sync status` 只访问 MS，将目标分支当前快照与计划固定的 HF 源文件逐一对比。它不会刷新源版本、发布文件、解锁或推进成功基线。规划和查询都只读取元数据及 `.sync/` 控制文件。
 
 ```bash
 ms-io sync status gb202.json
-ms-io sync status gb202.json --hash-budget 0
-ms-io sync status gb202.json --rehash --hash-budget 1048576
 ```
 
-三条命令分别使用默认补算预算、禁用非空文件补算和在 1 MiB 预算内强制复算普通 Git 文件。无论预算多大，核验都不会下载 LFS 对象。报告中的 `hash_bytes` 仅计摘要补算的文件字节。
+目标文件的大小和 SHA-256 取自 MS API。HF LFS 文件的预期摘要保存在计划中。HF 普通文件的预期摘要在上传时由源字节计算，随批次写入锁，成功后由本计划的清单提供。首次执行前、尚未完成的批次或终止后，普通文件即使同名同大小也可能列入 `unverifiable`。MS 缺少文件摘要时不会回读模型文件。
 
 `sync status` 和 `sync PLAN` 输出 JSON。文件全部一致时 `verified=true`，退出码为 0。缺失、多出、内容不同或无法核验时仍输出报告，退出码为 2。同步中断后尚有缺失文件时也会返回 2，脚本应继续读取报告中的锁信息。执行或协议错误返回 1，命令参数错误由 argparse 返回 2。发现冲突仍可成功保存计划，执行时会在写入前拒绝。
 
@@ -100,20 +96,20 @@ ms-io sync status gb202.json --rehash --hash-budget 1048576
   unset http_proxy https_proxy HTTP_PROXY all_proxy ALL_PROXY no_proxy
   export HTTPS_PROXY="http://$gateway:10808"
   export NO_PROXY="localhost,127.0.0.1,modelscope.cn,.modelscope.cn"
-  ms-io sync plan hf://Qwen/Qwen3-0.6B ms://Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --allow-pattern LICENSE --allow-pattern config.json --hash-budget 16384 -o sync__proxy.json &&
-  ms-io sync status sync__proxy.json --rehash --hash-budget 16384
+  ms-io sync plan hf://Qwen/Qwen3-0.6B ms://Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --allow-pattern tokenizer.json --allow-pattern model.safetensors -o sync__proxy.json &&
+  ms-io sync status sync__proxy.json
 )
 ```
 
 这里 HF 使用代理，MS 中国站及其子域直连。括号限制环境修改的作用域。示例要求 Linux 环境已安装 ms-io，只访问公开仓库，无需令牌。使用其他 MS 站点时应单独确认其直连域名。不要把本机网关、代理凭据或临时链接写入计划。
 
-## Plan v1
+## 计划格式与兼容性
 
 下载与同步共享外层字段，按 `kind` 校验各自的必填信息。以下为同步计划的最低要求。
 
 | 字段 | 约束 |
 |---|---|
-| `schema_version`、`kind` | 首版为 1，类型为 `download` 或 `sync`。拒绝未知版本与类型 |
+| `schema_version`、`kind` | 新同步计划为 `2`、`sync`，下载计划仍为 `1`、`download`。拒绝未知版本与类型 |
 | `plan_id`、`created_at` | 对决定执行行为的规范化 JSON 求 SHA-256，排除摘要自身、生成时间及派生统计。用于标识与检错，不提供签名认证 |
 | `source` | URI、站点、仓库类型、用户引用、固定提交 |
 | `target` | 同步目标 URI、站点、分支、预期可见性、起始提交或明确的待创建状态 |
@@ -123,9 +119,13 @@ ms-io sync status gb202.json --rehash --hash-budget 1048576
 
 使用 UTF-8 JSON，路径以仓库根为基准，区分大小写。沿用 `--allow-pattern` 和 `--ignore-pattern`，排除优先。计算摘要前按路径排序并使用确定性序列化，拒绝重复键、重复路径和文件目录冲突。执行前复算摘要并校验动作与统计，任何扩大写入范围的变化都要重新审阅。
 
-同步的 `logical_bytes` 累计相对当前目标尚未匹配的源文件字节，包含阻断与冲突项。两个 `*_upper_bytes` 仅估算首轮模型原始字节，不含 Base64、JSON、状态文件、补算和重试。未协商的 LFS 对象按完整传输估算，相同对象后续引用计入 `reuse_bytes`。计划动作 UNKNOWN 在执行时协商后在 `transfers` 中记录为 TRANSFER 或 REUSE。计划中的 `target.prior_state` 和 `target.outside` 分别绑定旧基线和范围外文件元数据。
+v2 按 `files[].source.storage` 区分 HF Git 与 LFS。`files[].storage` 表示 MS 目标存储方式。普通文件记录 Git 对象 ID、大小及 `sha256=null`，仅在执行时计算其原始内容摘要。首次接管同名同大小的普通文件时，`require_match=true` 要求读取的源字节与已审阅的目标摘要一致。计划 ID 绑定这项约束。
 
-运行时限额可小于计划估算。发起 PUT 或内联读取前，在所有线程间共同预留该文件的原始字节数。协商确认复用时不占用预算。失败或中途断开后保留该次预留，防止并发重试超额。预算不足会停止，已有锁和已提交的批次保留。跨进程接管使用新的限额，使用者需按剩余流量指定。调整该选项不改变计划 ID。
+`logical_bytes` 累计所有未跳过的源文件字节，包含阻断与冲突项。两个 `*_upper_bytes` 仅估算首轮模型原始字节，不含 Base64、JSON、控制文件和重试。普通文件按完整读取计入上界，即使大小和目标完全相同。HF LFS 对象在协商前按完整传输估算，相同对象后续引用计入 `reuse_bytes`。计划动作 `UNKNOWN` 在协商后记为 `TRANSFER` 或 `REUSE`。计划中的 `target.prior_state` 和 `target.outside` 分别绑定旧基线和范围外文件元数据。
+
+同步 v1 仍可离线审阅、执行、恢复和终止，保留原计划 ID、动作、批次及预算。旧计划可能已包含普通文件摘要，允许沿用已审阅的跳过决定。核验统一依赖 MS API。要应用新策略，请在处理完已有锁后重新规划。
+
+运行时限额可小于计划估算。每次读取 HF 文件前，在所有线程间共同预留该文件的原始字节数。HF LFS 对象在读取前已确认可复用时不占用预算。HF 普通文件即使随后由 MS 引用已有对象也计入预算，从暂存文件重试 PUT 不重复计费。失败或中途断开后保留该次预留，防止并发重试超额。预算不足会停止，已有锁和已提交的批次保留。跨进程接管使用新的限额，使用者需按剩余流量指定。调整该选项不改变计划 ID。
 
 计划不包含令牌、临时签名 URL、运行进度或机器专属缓存路径。凭据从执行环境读取，兼容 `MODELSCOPE_API_TOKEN`、`HUGGINGFACE_API_TOKEN` 和 `HF_TOKEN`。不同站点隔离凭据，跨域跳转不得自动转发令牌。并发、超时和缓冲预算不影响计划身份。
 

@@ -50,17 +50,19 @@ ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads
 
 ## HF → ModelScope 同步（实验性）
 
-只支持模型仓库。下面的公开仓示例只读。规划时最多读取 1024 字节的普通 Git 文件来补算摘要，查询时关闭非空文件的补算读取。
+只支持模型仓库。`sync plan` 与 `sync status` 只读取仓库元数据和 `.sync/` 控制文件，模型文件的传输发生在执行同步时。下面用公开仓的 LFS 权重演示只读核对。
 
 ```bash
-ms-io sync plan hf://Qwen/Qwen3-0.6B ms://Qwen/Qwen3-0.6B --allow-pattern config.json --allow-pattern model.safetensors --hash-budget 1024 -o sync__review.json
+ms-io sync plan hf://Qwen/Qwen3-0.6B ms://Qwen/Qwen3-0.6B --allow-pattern model.safetensors -o sync__review.json
 ms-io show sync__review.json
-ms-io sync status sync__review.json --hash-budget 0
+ms-io sync status sync__review.json
 ```
 
 `sync status` 按计划逐个核对目标文件，输出 JSON。文件一致返回 `0`。缺失、多出、内容不同或无法核验时返回 `2`，仍会列出差异、锁和基线。要确认同步已完成，同时检查 `verified=true`、`baseline_recorded=true` 和 `lock=null`。
 
-**摘要补算只允许读取普通 Git 文件。** 规划、同步和 `sync status` 默认每次最多补算 16 MiB。`sync status --rehash` 可强制复算普通 Git 文件。LFS 和存储类型不明的文件只用平台摘要，缺少摘要时不能通过核验。正常同步向目标传输文件的流量由 `--transfer-budget` 单独控制。
+**每份新计划都重新上传 HF 普通 Git 文件，只有 HF LFS 文件可以跳过或复用。** 普通文件在执行时读取，校验 Git 对象 ID 并计算 SHA-256。已提交批次恢复时无需重传，同一份成功计划在原提交上重放也只做核验。MS 端核验只用 API 提供的文件大小与 SHA-256。
+
+若普通文件尚无本计划的上传记录，`status` 可以判断路径和大小，同大小文件可能列入 `unverifiable`。首次接管同名且同大小的普通文件会检查原始内容是否相同。内容不同则停止，保留目标文件。详见[冲突与接管](docs/sync.md#从快照生成计划)。
 
 写入时将目标换成**自己管理的独立私有测试仓**，生成新计划。以下示例的目标 URI 是占位符。同步从环境读取 `MODELSCOPE_API_TOKEN` 和可选 `HF_TOKEN` 或 `HUGGINGFACE_API_TOKEN`。在 Git 工作区复制 `.env.example` 为 `.env`，仅在副本中填写令牌，通过 uv 显式加载。不要提交令牌、真实计划或实验回执。
 
@@ -71,7 +73,7 @@ uv run --no-sync --env-file .env ms-io sync sync__test.json --workers 1 --transf
 uv run --no-sync --env-file .env ms-io sync status sync__test.json
 ```
 
-审阅时关注 `CONFLICT`、`BLOCKED`、`EXTRA` 和 `upload_upper_bytes`。计划不上传、不建仓、不协商 LFS。实际流量还包括提交编码、元数据、补算与重试。即使所有模型文件都能跳过，首次执行同步也会写入目标 `.sync/`。额外文件会保留并导致严格核验失败。分批、创建私有仓和覆盖指定冲突的操作见[同步命令](docs/modelscope-io.md)。
+审阅时关注 `CONFLICT`、`BLOCKED`、`EXTRA`、`read_upper_bytes` 和 `upload_upper_bytes`。规划不上传、不建仓、不协商 LFS。实际流量还包括提交编码、元数据和重试。即使所有模型文件都能跳过，首次执行同步也会写入目标 `.sync/`。额外文件会保留并导致严格核验失败。分批、创建私有仓和覆盖指定冲突的操作见[同步命令](docs/modelscope-io.md)。
 
 ### 同步中断后
 
@@ -88,7 +90,9 @@ uv run --no-sync --env-file .env ms-io sync status sync__test.json
 
 ### 同步预算与仓库选项
 
-示例中两份文件合计 12,069 字节。`--transfer-budget` 限制本次同步为传输读取的源文件字节，每次尝试前按文件大小预留，包含内联文件和重试。设为 0 可只尝试复用、跳过或发布空文件，仍可能写入锁和提交。预算不足时先查看 `sync status`。摘要补算由 `--hash-budget` 单独控制。
+示例中两份文件合计 12,069 字节。`--transfer-budget` 限制本次同步为传输读取的源文件字节，每次尝试前按文件大小预留，包含内联文件和重试。设为 0 可只尝试复用、跳过或发布空文件，仍可能写入锁和提交。预算不足时先查看 `sync status`。
+
+HF 普通文件在 MS 上可能需要用 LFS 存储。客户端逐个暂存这类文件，超过 8 MiB 时使用系统临时目录，处理完关闭并清理。HF LFS 权重仍直接流式传输。
 
 若需创建私有仓，规划时加 `--create-private --license Apache-2.0`，许可须与所选源匹配。站点可能自动创建 README.md 和 .gitattributes。此时首次同步会停止，应以实际仓库重新规划，去掉建仓选项。
 
@@ -98,7 +102,7 @@ uv run --no-sync --env-file .env ms-io sync status sync__test.json
 
 新发行包和命令为 `ms-io`，Python 包为 `ms_io`。从源码安装后，用 `download plan` 生成下载计划，用 `download` 执行下载。旧版 v1 下载计划可直接用于 `show`、`download test` 和 `download`。同步使用 `sync plan` 和 `sync`，两个执行入口各自校验计划类型。
 
-新计划包含 `kind=download`、`schema_version=1`、源 URI 和内容摘要 `plan_id`。只执行可信来源的计划，摘要用于检错。下载仍使用 master，未固定 Git 提交。需要追踪变更时重新生成计划。带查询参数的 CDN 直链只记录主机名，执行时重新获取，私有仓库需在执行环境配置凭据。任一文件下载失败时 download 返回非零退出码。
+新下载计划包含 `kind=download`、`schema_version=1`、源 URI 和内容摘要 `plan_id`。同步计划使用 `kind=sync` 和 `schema_version=2`，旧同步计划仍按原动作和预算执行。只执行可信来源的计划，摘要用于检错。下载仍使用 master，未固定 Git 提交。需要追踪变更时重新生成计划。带查询参数的 CDN 直链只记录主机名，执行时重新获取，私有仓库需在执行环境配置凭据。任一文件下载失败时 download 返回非零退出码。
 
 ## 生成计划
 
