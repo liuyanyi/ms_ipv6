@@ -17,7 +17,7 @@ from .snapshot import (
     observe,
     snapshot_at,
 )
-from .state import final_actions, lock_data, records, source_file, user_files
+from .state import Control, final_actions, lock_data, records, source_file, user_files
 from .transfer import Transfer
 
 # Keep the original 35.5 s total sleep allowance, limiting the longest
@@ -233,6 +233,12 @@ class Executor:
         expected: str | None,
     ) -> None:
         """Accept only the observed new tip and its matching immutable records."""
+        previous = self.current.control
+        intended = (
+            Control(*records(self.plan, before, self.transfer.git_sha256))
+            if label == "verified"
+            else Control(previous.state, previous.manifest, marker)
+        )
         for pause in POLL_DELAYS:
             try:
                 head = self._poll_head(pause)
@@ -243,7 +249,9 @@ class Executor:
                     continue
                 if expected and head.commit != expected:
                     raise ValueError("提交后出现计划外分支头")
-                snap = snapshot_at(self.ms, head, previous=self.current.control)
+                # Only a matching full commit ID permits digest-based readback.
+                # Recover a lost reply by fetching the actual control records.
+                snap = snapshot_at(self.ms, head, known=intended if expected else None)
             except RemoteError as exc:
                 if exc.status != 404 and not exc.transient:
                     raise
@@ -284,26 +292,14 @@ class Executor:
                     p: f for p, f in self.current.tree.items() if p != LOCK
                 }:
                     continue
-            elif not self._success(snap, before):
+            elif (
+                snap.control != intended or snap.tree[STATE].last_change != snap.commit
+            ):
                 continue
             self.current = snap
             return
         raise ValueError(
             "提交结果未确认，禁止盲重试。请使用 ms-io sync status 核对目标和锁"
-        )
-
-    def _success(self, snap: Snapshot, content_commit: str) -> bool:
-        if (
-            not snap.control.state
-            or snap.control.state["plan_id"] != self.plan["plan_id"]
-        ):
-            return False
-        state, manifest = records(self.plan, content_commit, self.transfer.git_sha256)
-        return (
-            snap.control.lock is None
-            and snap.control.state == state
-            and snap.control.manifest == manifest
-            and snap.tree[STATE].last_change == snap.commit
         )
 
     def _checkpoint(

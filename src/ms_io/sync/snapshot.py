@@ -50,15 +50,13 @@ def observe(
 
 
 def snapshot_at(
-    ms: ModelScope, head: Head, *, previous: Control | None = None
+    ms: ModelScope, head: Head, *, known: Control | None = None
 ) -> Snapshot:
     """Read one already resolved immutable head without re-resolving the branch."""
     if head.commit is None:
         return Snapshot(head, {}, Control())
     tree = ms.tree(head.commit)
-    return Snapshot(
-        head, tree, read_control(ms, tree, head.commit, head.branch, previous)
-    )
+    return Snapshot(head, tree, read_control(ms, tree, head.commit, head.branch, known))
 
 
 def plan_from_sites(

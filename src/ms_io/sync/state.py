@@ -88,8 +88,8 @@ def _read(
         raise ValueError(f"远端状态文件必须是普通 Git 文件 {path}")
     if file.size > MAX_BODY:
         raise ValueError("远端状态文件超出预算")
-    # A previous validated baseline can supply the exact same canonical bytes.
-    # Check the fresh listing every time. The lock always gets a new read.
+    # Only the fresh listing can establish that the remote bytes match the
+    # exact canonical record we sent or already validated in this run.
     if known is not None and file.sha256:
         cached = canonical(known)
         if (
@@ -158,13 +158,14 @@ def read_control(
     tree: Tree,
     commit: str,
     branch: str,
-    previous: Control | None = None,
+    known: Control | None = None,
 ) -> Control:
     """Read the control directory at exactly the same commit as the data."""
     user_files(tree)
+    known = known or Control()
     out = Control()
     if LOCK in tree:
-        lock = _read(ms, tree, commit, LOCK)
+        lock = _read(ms, tree, commit, LOCK, known.lock)
         if (
             lock.keys() - {"git_sha256"}
             != {
@@ -198,10 +199,8 @@ def read_control(
         return out
     if STATE not in tree or MANIFEST not in tree:
         raise ValueError("成功基线不完整")
-    state = _read(ms, tree, commit, STATE, previous.state if previous else None)
-    manifest = _read(
-        ms, tree, commit, MANIFEST, previous.manifest if previous else None
-    )
+    state = _read(ms, tree, commit, STATE, known.state)
+    manifest = _read(ms, tree, commit, MANIFEST, known.manifest)
     if state.keys() != {
         "format",
         "plan_id",

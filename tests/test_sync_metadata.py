@@ -96,8 +96,8 @@ def test_same_size_first_adoption_protects_existing_target(peer):
     assert inspect_target(ms, approved)["mismatch"][0]["path"] == "LICENSE"
 
 
-@pytest.mark.parametrize("case", ["unchanged", "changed", "no_digest"])
-def test_reconciliation_reuses_only_verified_baseline_bytes(peer, case):
+@pytest.mark.parametrize("case", ["unchanged", "changed", "no_digest", "lost"])
+def test_reconciliation_checks_canonical_bytes_against_fresh_listing(peer, case):
     hub, client = peer
     hf, ms = hub.connect(client)
     first = plan_from_sites(hf, ms, allow=["LICENSE"])
@@ -106,7 +106,9 @@ def test_reconciliation_reuses_only_verified_baseline_bytes(peer, case):
         hub.ref = "d" * 40
         hub.hf[hub.ref] = {"LICENSE": b"other!"}
     elif case == "no_digest":
-        hub.no_digest = {STATE, MANIFEST}
+        hub.no_digest = {LOCK, STATE, MANIFEST}
+    elif case == "lost":
+        hub.lose = {"batch", "verified"}
     plan = plan_from_sites(hf, ms, allow=["LICENSE"])
     hub.requests.clear()
     result = Executor(hf, ms, plan).run()
@@ -116,11 +118,38 @@ def test_reconciliation_reuses_only_verified_baseline_bytes(peer, case):
         for req in hub.requests
         if req.url.host == "ms.test" and req.url.path.endswith("/repo")
     ]
-    # The first snapshot and the lock created with the batch come from MS.
-    assert reads.count(LOCK) == 1
-    assert reads.count(STATE) == (3 if case == "no_digest" else 2)
-    assert reads.count(MANIFEST) == {"unchanged": 1, "changed": 2, "no_digest": 3}[case]
+    # Always read the initial snapshot. Re-fetch all records if the listing
+    # lacks hashes or the POST reply did not identify the resulting commit.
+    assert reads == (
+        [STATE, MANIFEST, LOCK, STATE, MANIFEST, STATE, MANIFEST]
+        if case in ("no_digest", "lost")
+        else [STATE, MANIFEST]
+    )
     assert inspect_target(ms, plan)["verified"]
+
+
+@pytest.mark.parametrize("path", [LOCK, STATE, MANIFEST])
+def test_changed_control_bytes_cannot_be_confirmed_from_intended_record(
+    peer, monkeypatch, path
+):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    plan = plan_from_sites(hf, ms, allow=["LICENSE"])
+    commit = ms.commit
+
+    def corrupt(branch, actions, message):
+        result = commit(branch, actions, message)
+        if path in hub.files():
+            raw = hub.files()[path]
+            # The same length and last-change commit are insufficient.
+            hub.history[hub.head][path] = (b" " + raw[1:], hub.head, False)
+        return result
+
+    monkeypatch.setattr(ms, "commit", corrupt)
+    with pytest.raises(ValueError):
+        Executor(hf, ms, plan).run()
+    assert any(req.url.params.get("FilePath") == path for req in hub.requests)
+    assert len(hub.commits) == (1 if path == LOCK else 2)
 
 
 def test_same_size_publication_corruption_cannot_become_expected_digest(
@@ -268,6 +297,39 @@ def test_empty_batch_commits_only_verified_baseline(peer):
     assert [a["path"] for a in hub.commits[0]["actions"]] == [STATE, MANIFEST]
     assert not source_reads(hub) and not result["lock"]
     assert inspect_target(ms, plan)["baseline_recorded"]
+
+
+def test_resume_after_combined_pointer_and_lock_needs_no_source_or_offer(peer):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    data = b"x" * 65537
+    hub.hf[SOURCE_SHA] = {"tokenizer.json": data}
+    hub.blobs[sha(data)] = data
+    plan = plan_from_sites(hf, ms)
+
+    def interrupt(req):
+        if "/commit/" in req.url.path and b"ms-io verified" in req.content:
+            raise KeyboardInterrupt
+
+    hub.fail = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        Executor(hf, ms, plan).run()
+    hub.fail = None
+    assert len(hub.commits) == 1 and STATE not in hub.files()
+    hub.requests.clear()
+    pending = inspect_target(ms, plan)
+    assert pending["lock"]["matches_plan"] and pending["committed_batches"] == 1
+    assert pending["verified"] and not pending["baseline_recorded"]
+    with pytest.raises(ValueError, match="已锁定"):
+        Executor(hf, ms, plan).run()
+    result = Executor(hf, ms, plan, transfer_budget=0).run(
+        resume=True, expected_run_id=pending["lock"]["run_id"]
+    )
+    assert result["verified"] and result["baseline_recorded"] and not result["lock"]
+    assert not source_reads(hub) and not result["blob_requests"]
+    assert not any(
+        req.method == "PUT" or "/lfs/" in req.url.path for req in hub.requests
+    )
 
 
 def test_lock_before_first_put_contains_no_unpublished_hashes(peer):
