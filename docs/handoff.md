@@ -1,6 +1,6 @@
 # ModelScope IO 开发交接
 
-更新于 2026-12-16，开发分支 `design/modelscope-io`，版本 0.4.0 尚未发布。本轮从 [08c1d2b](https://github.com/liuyanyi/ms_ipv6/commit/08c1d2b) 接手。用 `git log --oneline 08c1d2b..HEAD` 可查看下列五个代码提交和随后的文档提交。
+更新于 2026-12-17，开发分支 `design/modelscope-io`，版本 0.4.0 尚未发布。首轮从 [08c1d2b](https://github.com/liuyanyi/ms_ipv6/commit/08c1d2b) 接手。用 `git log --oneline 08c1d2b..bfb7d65` 可查看下列五个代码提交和随后的文档提交。
 
 **下载迁移已完成。HF → MS 模型同步已实现实验版。** 正式 24 小时样本已完成。本版采用文件级续传，同一目标分支同时只允许一个发布进程。[S0 协议验证](s0.md) 记录私有仓协议行为和边界。[S6 集成与性能](s6.md) 记录真实跨机接管、中断恢复、文件回读、历史清单与吞吐。
 
@@ -16,31 +16,43 @@
 - [命令与计划](modelscope-io.md) 定义 URI、计划身份与执行边界。
 - [仓库同步与恢复](sync.md) 定义三方比较、传输、发布、锁和严格核验规则。
 
+## 当前命令
+
+2026-12-17 已将下载和同步拆成两条执行路径。`download test` 检查 DNS，`sync status` 统一核对目标文件、锁和基线。`show` 仍是共用入口。计划 JSON 与远端锁的格式保持不变。原有计划可继续使用，命令示例见 [README](../README.md)。
+
+| 任务 | 规划 | 执行 |
+|---|---|---|
+| 下载 | `ms-io download plan ms://owner/repo -o model__example.json` | `ms-io download model__example.json --local-dir ./models` |
+| 同步 | `ms-io sync plan hf://owner/repo ms://my-org/isolated-test -o sync__test.json` | `ms-io sync sync__test.json --workers 4` |
+
 ## 接手中断的同步
 
-1. 保留原计划，在接手机器上单独配置凭据。用 `ms-io show sync__test.json` 核对目标分支和计划 ID，再用 `ms-io status sync__test.json` 检查已提交批次和锁。
-2. 若 `baseline_recorded=true` 且锁已释放，直接运行 `ms-io verify sync__test.json`。若锁属于其他计划或无法确认进度，先查明原因。
-3. 若锁属于同一计划，先确认旧进程已停止、目标没有计划外修改，再将 `RUN_ID` 替换为 `lock.run_id`，执行 `ms-io apply sync__test.json --single-writer --take-over RUN_ID --workers 4`。若有流量限制，按剩余额度重新指定 `--transfer-budget`。完成后再运行 `verify`。
+1. 保留原计划，在接手机器上单独配置凭据。用 `ms-io show sync__test.json` 核对目标分支和计划 ID，再用 `ms-io sync status sync__test.json` 核对文件和锁。缺失、多出、内容不同或无法核验时返回 2，仍可从报告读取锁和已提交批次。
+2. 若 `verified=true`、`baseline_recorded=true` 且 `lock=null`，本计划已成功完成。文件全部一致时也可能尚未解锁。若锁属于其他计划或无法确认锁的有效性，先查明原因。
+3. 若 `lock.matches_plan=true`，确认旧进程已停止，再选择恢复或终止。继续传输用 `ms-io sync sync__test.json --resume --workers 4`。若有流量限制，按剩余额度重新指定 `--transfer-budget`。恢复会自动核验并在通过后记录成功基线和解锁。
+4. 决定终止时用 `ms-io sync sync__test.json --abort`。只删除本计划的锁，保留已提交文件和上次成功基线。解锁会改变分支头，下一位写者须重新规划。无锁时恢复和终止都会被拒绝。两种操作均可附加 `--run-id RUN_ID`，要求锁持有者仍为已核对的 `lock.run_id`。
 
 执行器按[文件级续传](sync.md#文件级续传)核对并跳过已提交批次。完整上传但还未提交的 LFS 对象重新确认可用后复用。只传了一部分且仍需上传的文件从头重传。文件内断点续传不列入本版待办。
 
-[`--single-writer`](sync.md#http-发布的单写者约束) 表示操作者确认同步期间没有其他进程、网页编辑或 Git 推送写入同一目标分支。即使两个任务写不同目录，也共享分支头和 `.sync/`。HTTP 客户端检查分支头与提交之间仍有时间窗口，远端锁用于对账和接管，不能保证互斥。一个进程可并行传输多个文件，其他机器也可只读查询。
+**摘要补算只读取普通 Git 文件。** 规划、执行和 `sync status` 每次调用默认预算 16 MiB。`--hash-budget 0` 关闭非空文件补算。`sync status --rehash` 也只复算普通 Git 文件。LFS 和存储类型不明的文件仅核对平台摘要，缺少必要摘要会阻断规划中的对应动作或导致核验失败。以下真实实验中的 LFS 回读属于当时的独立实验，当前核验命令不会下载这些对象。
+
+[同一目标分支只允许一个写者](sync.md#http-发布的单写者约束)。启动时自动检查锁，已有锁时普通同步停止。即使两个任务写不同目录，也共享分支头和 `.sync/`。HTTP 客户端检查分支头与提交之间仍有时间窗口，避免两台机器同时启动或在同步时另行写入该分支。一个进程可并行传输多个文件，其他机器可只读查询。
 
 ## 当前实现
 
 | 入口 | 已完成的工作 |
 |---|---|
 | [pyproject.toml](../pyproject.toml) | Python ≥3.10，发行包和 CLI 为 `ms-io`，导入名为 `ms_io`。0.4.0 尚未发布，仓库仍为 `liuyanyi/ms_ipv6`，计划更名为 `modelscope-io` |
-| [CLI](../src/ms_io/cli.py) | `plan download`、`plan sync`、`show`、`apply`、`status`、`verify`、`test`、版本查询。未提供旧 CLI 别名 |
+| [CLI](../src/ms_io/cli.py) | `download plan`、`download test`、`download`、`sync plan`、`sync status`、`sync`、`show`、版本查询。未提供旧 CLI 别名 |
 | [下载计划](../src/ms_io/download/plan.py) | 解析 `ms://owner/repo` 和简写，校验计划摘要、路径和类型。兼容旧版 v1 下载计划 |
 | [下载器](../src/ms_io/download/downloader.py) | 模型和数据集识别、过滤、直链刷新、IPv6 与 DNS、并发下载、大小和摘要校验 |
 | [S0 探针](../src/ms_io/sync/probe.py) | 独立私有仓 stage、resume、cross，每档独立 128 KiB 样本，提交前记录、脱敏响应结构、重传量、混合字节回读 |
-| [快照与核验](../src/ms_io/sync/snapshot.py) | [HF](../src/ms_io/sync/hf.py) 固定提交与分页、[MS](../src/ms_io/sync/ms.py) 固定提交与逐目录遍历、可选摘要补算、严格差异和只读进度 |
+| [快照与核验](../src/ms_io/sync/snapshot.py) | [HF](../src/ms_io/sync/hf.py) 固定提交与分页、[MS](../src/ms_io/sync/ms.py) 固定提交与逐目录遍历、普通 Git 文件摘要补算、严格差异和只读锁查询 |
 | [同步计划](../src/ms_io/sync/plan.py) | 离线三方比较、覆盖路径、缺证据阻断、保留 extra、编码预算、批次与统计重算 |
 | [传输](../src/ms_io/sync/transfer.py) | 逐对象协商、同仓 Git LFS 证据与长度核对、按摘要去重、1 MiB 拉取式 PUT、整文件重试、跨线程与批次共享的可选传输预算和分阶段计时 |
-| [执行器](../src/ms_io/sync/execute.py) | 仅显式单写者。锁和批次一起提交，丢失回包先对账，可选[精确 LFS 规则检查](../src/ms_io/sync/attributes.py)，显式接管与放弃锁，严格通过后才发布[成功基线](../src/ms_io/sync/state.py) |
+| [执行器](../src/ms_io/sync/execute.py) | 启动自动检查锁。锁和批次一起提交，丢失回包先对账，可选[精确 LFS 规则检查](../src/ms_io/sync/attributes.py)，显式恢复与终止，严格通过后才发布[成功基线](../src/ms_io/sync/state.py) |
 
-下载仍读取 master，默认跳过已有文件，未完成文件重新下载。同步固定源提交并重新核验目标。CLI 按 kind 分派，再由各模块校验自己的字段。旧下载计划只进入下载路径。
+下载仍读取 master，默认跳过已有文件，未完成文件重新下载。同步固定源提交并重新核验目标。执行命令分别校验计划类型，只有 show 根据 kind 选择展示方式。旧下载计划只进入下载路径。
 
 ### 复查基线
 
@@ -55,18 +67,26 @@ uv run --no-sync mypy src
 uv run --no-sync pytest -q -k "not test_ipv6_connection"
 ```
 
-本轮 Windows Python 3.10.22 与 3.12.14 各通过 113 项完整测试，含默认公网 IPv6 用例。Ubuntu 26.04 WSL 的 Python 3.14.4 通过 112 项离线测试。Ruff 检查、格式和 mypy 全包检查通过。公开 MS 仓按过滤计划下载 LICENSE 与 config.json 共 12,069 字节，两份摘要及重复运行跳过均已验证。
+2026-12-17 合并文件核验命令并限制摘要读取后，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 127 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Ruff 检查、格式和 mypy 全包检查通过。本轮未重跑公网 IPv6 用例，未连接真实模型仓库。
 
-已用公开 HF 仓与私有 MS 仓实测 plan、show、apply、status 和 verify。将 Windows 计划交给本机 WSL，在仅允许 GET 的条件下完成重放和六文件复算，4,470,726 字节匹配。另完成 Windows 写内容、WSL 接管核验并解锁的 14 文件实验。WSL 直连 HF 失败，显式使用 Windows 宿主网关代理后，原生客户端通过了公开 HF 读取及两端只读核验。配置见 [WSL 网络](modelscope-io.md#wsl-网络)。独立 VPS 接管 Windows 初始锁的实验也已通过，双端各回读 14 项、428,345 字节。
+模拟服务检查了实际 HTTP 请求。3 字节的 LFS 文件在缺摘要、强制复算和大预算下均未因核验被读取。目标 LFS 缺少摘要时，执行器保留锁、不写成功基线，接管复查仍会阻止写入。平台摘要恢复后，原计划可继续完成。普通 Git 文件补算受预算限制。状态查询只向 MS 发 GET，文件有差异时仍输出锁信息。
 
-wheel 与源码包通过 Twine 严格检查。源码包解压后以包内源码运行，112 项离线测试通过。在独立环境按锁定运行依赖安装 wheel 后，CLI 和 S0 帮助可用。以 `--transfer-budget 0 --hash-budget 0` 重放六文件与跨机十四文件计划，连同 status 和 verify 共 90 次 GET，未传输模型内容、未发送写请求。
+本机离线审阅了此前生成的 20 份同步计划和 2 份下载计划，全部通过。另从 `bfb7d65` 导出旧执行器，在模拟仓分别于内容提交前、成功基线写入前中断。新 CLI 对两种旧锁分别执行恢复和终止，四组都通过，恢复未重复上传完整对象。此轮未在真实仓库写入。
+
+### 此前的实测记录
+
+2026-12-15 至 16 日使用当时的 CLI 实测以下场景。公开 MS 仓按过滤计划下载 LICENSE 与 config.json 共 12,069 字节，两份摘要及重复运行跳过均已验证。
+
+已用公开 HF 仓与私有 MS 仓实测规划、离线审阅、执行、查询和核验。将 Windows 计划交给本机 WSL，在仅允许 GET 的条件下完成重放和六文件复算，4,470,726 字节匹配。另完成 Windows 写内容、WSL 接管核验并解锁的 14 文件实验。WSL 直连 HF 失败，显式使用 Windows 宿主网关代理后，原生客户端通过了公开 HF 读取及两端只读核验。配置见 [WSL 网络](modelscope-io.md#wsl-网络)。独立 VPS 接管 Windows 初始锁的实验也已通过，双端各回读 14 项、428,345 字节。
+
+当时在独立环境按锁定运行依赖安装 wheel 后，CLI 和 S0 帮助可用。以 `--transfer-budget 0 --hash-budget 0` 重放六文件与跨机十四文件计划，连同进度查询和独立核验 共 90 次 GET，未传输模型内容、未发送写请求。
 
 已在获授权的旧环境用[离线回放脚本](../tests/replay_sync_history.py)直接检查迁移前后两份清单与源文件列表，重现 169 个路径、163 个权重匹配及 LICENSE 严格失败。原 17 对象增量仍缺更早的那份清单。当前公开 gb202 已改变提交 ID，169 个文件的 Git 对象 ID 与历史终点相同。该对照不替代原增量。
 
 ## 已定边界
 
 - 首版只做 HF → MS 模型仓库，预留 MS → HF。通过两个 URI 表示方向。保持 Python 和现有下载能力，不引入常驻服务或 SQLite。
-- 先生成可跨机器审阅的 JSON，再执行。plan 不写远端。固定源提交、目标基线、范围和策略。目标意外变化时停止。调整 workers 不改变计划身份。
+- 先生成可跨机器审阅的 JSON，再执行。规划不写远端。固定源提交、目标基线、范围和策略。目标意外变化时停止。调整 workers 不改变计划身份。
 - 记录源提交，不迁移 Git 历史。目标 `.sync/` 保存成功基线、逐文件清单和临时锁。额外文件默认保留并报告，严格核验失败不推进基线。
 - 传输与发布分开。优先一次提交模型内容，锁和核验记录可产生额外提交。不能为减少提交次数而丢失文件级恢复能力。
 

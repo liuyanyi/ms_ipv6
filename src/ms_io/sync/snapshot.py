@@ -1,4 +1,4 @@
-"""Read-only planning, status and independent verification."""
+"""Read-only planning and file comparison against a pinned target snapshot."""
 
 import hashlib
 from dataclasses import dataclass, replace
@@ -29,11 +29,16 @@ class HashBudget:
         *,
         rehash: bool = False,
     ) -> Tree:
-        """Fill in missing digests first for small files, leaving the rest unknown."""
+        """Read only confirmed Git files. LFS and unknown storage keep platform evidence."""
         out = tree.copy()
         for path in sorted(tree, key=lambda p: (tree[p].size, p)):
             f = tree[path]
-            if path in TOOLS or not selected(path, scope) or (f.sha256 and not rehash):
+            if (
+                f.storage != "git"
+                or path in TOOLS
+                or not selected(path, scope)
+                or (f.sha256 and not rehash)
+            ):
                 continue
             if f.size > self.remaining:
                 if rehash:
@@ -60,6 +65,22 @@ class Snapshot:
     def commit(self) -> str:
         """A required commit for existing targets."""
         return hex_id(self.head.commit, 40)
+
+    def matches_lock(self, plan: dict) -> bool:
+        """Accept the same checkpoint for status, resume and abort."""
+        lock = self.control.lock
+        target = plan["target"]
+        return (
+            lock is not None
+            and lock["plan_id"] == plan["plan_id"]
+            and lock["source_commit"] == plan["source"]["commit"]
+            and lock["target_start"] == target["commit"]
+            and lock["completed"] <= plan["summary"]["batches"]
+            and self.head.branch == target["branch"]
+            and self.head.visibility == target["visibility"]
+            and self.control.fingerprint() == target["prior_state"]
+            and self.tree[LOCK].last_change == self.commit
+        )
 
 
 def observe(
@@ -93,14 +114,18 @@ def plan_from_sites(
     hash_budget: int = DEFAULT_HASH_BUDGET,
 ) -> dict:
     """Collect metadata and limited raw hashes. Never POST or acquire locks."""
+    if ref is not None:
+        revision(ref)
     if branch is not None:
         revision(branch)
     scope = {"allow": patterns(allow), "ignore": patterns(ignore)}
-    commit, source = hf.snapshot(ref)
-    user_files(source, source=True)
     target = observe(ms, branch, allow_missing=create_private)
     if target.control.lock:
-        raise ValueError("目标已有锁，请先用原计划查询 status 并恢复")
+        raise ValueError(
+            "目标分支已锁定，请用原计划查询 ms-io sync status，确认旧进程已停止后再恢复或终止"
+        )
+    commit, source = hf.snapshot(ref)
+    user_files(source, source=True)
     budget = HashBudget(hash_budget)
     source = budget.fill(hf, commit, source, scope)
     tree = target.tree
@@ -167,9 +192,13 @@ def compare(plan: dict, tree: Tree) -> dict:
 
 
 def inspect_target(
-    ms: ModelScope, plan: dict, *, hash_budget: int = 0, rehash: bool = False
+    ms: ModelScope,
+    plan: dict,
+    *,
+    hash_budget: int = DEFAULT_HASH_BUDGET,
+    rehash: bool = False,
 ) -> dict:
-    """Read-only report. Never infer uncommitted upload progress from missing paths."""
+    """Compare files against the plan and report the lock without changing it."""
     target = plan["target"]
     snap = observe(ms, target["branch"], allow_missing=target["commit"] is None)
     if snap.head.visibility != target["visibility"]:
@@ -189,13 +218,9 @@ def inspect_target(
         and records(plan, state["content_commit"]) == (state, snap.control.manifest)
     )
     completed = None
-    if (
-        lock
-        and lock["plan_id"] == plan["plan_id"]
-        and lock["completed"] <= plan["summary"]["batches"]
-        and snap.tree[LOCK].last_change == snap.head.commit
-    ):
-        completed = lock["completed"]
+    matches = snap.matches_lock(plan)
+    if lock:
+        completed = lock["completed"] if matches else None
     elif recorded:
         completed = plan["summary"]["batches"]
     elif snap.head.commit == target["commit"]:
@@ -209,7 +234,13 @@ def inspect_target(
         "hash_bytes": budget.used,
         "tools": sorted(TOOLS.intersection(snap.tree)),
         "lock": (
-            {"run_id": lock["run_id"], "plan_id": lock["plan_id"]} if lock else None
+            {
+                "run_id": lock["run_id"],
+                "plan_id": lock["plan_id"],
+                "matches_plan": matches,
+            }
+            if lock
+            else None
         ),
         "committed_batches": completed,
         "visible_files": report["matched"]

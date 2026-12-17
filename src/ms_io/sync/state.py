@@ -59,6 +59,8 @@ def identity_check(value: dict) -> None:
 
 def _read(ms: ModelScope, tree: Tree, commit: str, path: str) -> dict:
     file = tree[path]
+    if file.storage != "git":
+        raise ValueError(f"远端状态文件必须是普通 Git 文件 {path}")
     if file.size > MAX_BODY:
         raise ValueError("远端状态文件超出预算")
     raw = b"".join(ms.read(commit, path, file.size))

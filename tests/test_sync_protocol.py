@@ -7,7 +7,7 @@ import pytest
 
 from ms_io.sync.http import RemoteError
 from ms_io.sync.ms import ModelScope, parse_offer
-from ms_io.sync.snapshot import plan_from_sites
+from ms_io.sync.snapshot import inspect_target, plan_from_sites
 
 from .hub import SOURCE_SHA, sha
 
@@ -81,6 +81,63 @@ def test_hf_fixed_pagination_and_missing_page(peer):
     )
     with pytest.raises(ValueError, match="站点"):
         hf.snapshot(None)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "storage"),
+    [
+        ({"oid": "b" * 40, "lfs": {"size": 3}}, "lfs"),
+        ({"oid": "b" * 40, "xetHash": "c" * 64}, "unknown"),
+        ({}, "unknown"),
+    ],
+)
+def test_hf_never_downloads_lfs_or_ambiguous_files_to_fill_digests(
+    peer, metadata, storage
+):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.hf[SOURCE_SHA] = {"config.json": b"abc"}
+
+    def tree(req):
+        if "/tree/" in req.url.path:
+            return httpx.Response(
+                200,
+                json=[{"path": "config.json", "type": "file", "size": 3, **metadata}],
+            )
+
+    hub.fail = tree
+    plan = plan_from_sites(hf, ms, hash_budget=10**12)
+    assert plan["files"][0]["source"]["storage"] == storage
+    assert plan["summary"]["blocked"] == 1
+    assert not any("/resolve/" in r.url.path for r in hub.requests)
+
+
+@pytest.mark.parametrize("is_lfs", [True, None])
+def test_ms_only_hashes_confirmed_git_files_even_with_rehash(peer, is_lfs):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.history[hub.head]["LICENSE"] = (b"line\r\n", hub.head, is_lfs)
+    hub.no_digest = {"LICENSE"}
+    plan = plan_from_sites(hf, ms, allow=["LICENSE"])
+    assert plan["summary"]["blocked"] == 1
+    for rehash in (False, True):
+        result = inspect_target(ms, plan, hash_budget=10**12, rehash=rehash)
+        assert result["unverifiable"] == ["LICENSE"] and not result["verified"]
+        assert result["hash_bytes"] == 0
+    hub.no_digest.clear()
+    result = inspect_target(ms, plan, rehash=True)
+    assert result["verified"] and result["evidence"] == {"LICENSE": "ms"}
+    assert not any(r.url.path.endswith("/repo") for r in hub.requests)
+
+
+@pytest.mark.parametrize("is_lfs", [True, None])
+def test_control_files_must_be_git_before_reading(peer, is_lfs):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.history[hub.head][".sync/lock.json"] = (b"{}", hub.head, is_lfs)
+    with pytest.raises(ValueError, match="普通 Git"):
+        plan_from_sites(hf, ms)
+    assert not any(r.url.path.endswith("/repo") for r in hub.requests)
 
 
 def test_ms_directory_null_missing_truncation_and_root_authority(peer, monkeypatch):

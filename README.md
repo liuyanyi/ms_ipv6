@@ -27,67 +27,83 @@ python -m pip install .
 
 ```bash
 # 生成计划，自动识别仓库类型
-ms-io plan download ms://Qwen/Qwen3-0.6B
+ms-io download plan ms://Qwen/Qwen3-0.6B
 
 # 离线审阅文件清单和预计下载量
 ms-io show model__Qwen__Qwen3-0.6B.json
 
 # 检查 CDN 直链域名的 IPv6 解析
-ms-io test model__Qwen__Qwen3-0.6B.json --raw-dns auto
+ms-io download test model__Qwen__Qwen3-0.6B.json --raw-dns auto
 
 # 按计划下载
-ms-io apply model__Qwen__Qwen3-0.6B.json --local-dir ./downloads/Qwen3-0.6B -v
+ms-io download model__Qwen__Qwen3-0.6B.json --local-dir ./downloads/Qwen3-0.6B -v
 ```
 
 数据集使用相同流程：
 
 ```bash
-ms-io plan download ms://tencent-community/CL-bench
-ms-io apply dataset__tencent-community__CL-bench.json --local-dir ./downloads/CL-bench
+ms-io download plan ms://tencent-community/CL-bench
+ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads/CL-bench
 ```
 
 计划默认命名为 `{repo_type}__{repo_id}.json`，仓库 ID 中的 `/` 替换为 `__`。也可通过 `--output` 指定输出文件。
 
 ## HF → ModelScope 同步（实验性）
 
-只支持模型仓库。下面的公开仓示例只读取目录、摘要和小文件，不执行发布。使用 `--hash-budget 0` 可关闭非空文件的补算读取，缺少可信摘要的路径会阻止执行。
+只支持模型仓库。下面的公开仓示例只读。规划时最多读取 1024 字节的普通 Git 文件来补算摘要，查询时关闭非空文件的补算读取。
 
 ```bash
-ms-io plan sync hf://Qwen/Qwen3-0.6B ms://Qwen/Qwen3-0.6B --allow-pattern config.json --allow-pattern model.safetensors --hash-budget 1024 -o sync__review.json
+ms-io sync plan hf://Qwen/Qwen3-0.6B ms://Qwen/Qwen3-0.6B --allow-pattern config.json --allow-pattern model.safetensors --hash-budget 1024 -o sync__review.json
 ms-io show sync__review.json
-ms-io status sync__review.json
-ms-io verify sync__review.json --hash-budget 0
+ms-io sync status sync__review.json --hash-budget 0
 ```
+
+`sync status` 按计划逐个核对目标文件，输出 JSON。文件一致返回 `0`。缺失、多出、内容不同或无法核验时返回 `2`，仍会列出差异、锁和基线。要确认同步已完成，同时检查 `verified=true`、`baseline_recorded=true` 和 `lock=null`。
+
+**摘要补算只允许读取普通 Git 文件。** 规划、同步和 `sync status` 默认每次最多补算 16 MiB。`sync status --rehash` 可强制复算普通 Git 文件。LFS 和存储类型不明的文件只用平台摘要，缺少摘要时不能通过核验。正常同步向目标传输文件的流量由 `--transfer-budget` 单独控制。
 
 写入时将目标换成**自己管理的独立私有测试仓**，生成新计划。以下示例的目标 URI 是占位符。同步从环境读取 `MODELSCOPE_API_TOKEN` 和可选 `HF_TOKEN` 或 `HUGGINGFACE_API_TOKEN`。在 Git 工作区复制 `.env.example` 为 `.env`，仅在副本中填写令牌，通过 uv 显式加载。不要提交令牌、真实计划或实验回执。
 
 ```bash
-uv run --no-sync --env-file .env ms-io plan sync hf://Qwen/Qwen3-0.6B ms://my-org/isolated-test --revision c1899de289a04d12100db370d81485cdf75e47ca --target-revision master --allow-pattern config.json --allow-pattern LICENSE -o sync__test.json
+uv run --no-sync --env-file .env ms-io sync plan hf://Qwen/Qwen3-0.6B ms://my-org/isolated-test --revision c1899de289a04d12100db370d81485cdf75e47ca --target-revision master --allow-pattern config.json --allow-pattern LICENSE -o sync__test.json
 ms-io show sync__test.json
-uv run --no-sync --env-file .env ms-io apply sync__test.json --single-writer --workers 1 --transfer-budget 12069
-uv run --no-sync --env-file .env ms-io verify sync__test.json
+uv run --no-sync --env-file .env ms-io sync sync__test.json --workers 1 --transfer-budget 12069
+uv run --no-sync --env-file .env ms-io sync status sync__test.json
 ```
 
-审阅时关注 `CONFLICT`、`BLOCKED`、`EXTRA` 和 `upload_upper_bytes`。计划不上传、不建仓、不协商 LFS。实际流量还包括提交编码、元数据、补算与重试。即使所有模型文件都能跳过，首次 apply 也会写入目标 `.sync/`。额外文件会保留并导致严格核验失败。分批、创建私有仓和覆盖指定冲突的操作见[同步命令](docs/modelscope-io.md)。
+审阅时关注 `CONFLICT`、`BLOCKED`、`EXTRA` 和 `upload_upper_bytes`。计划不上传、不建仓、不协商 LFS。实际流量还包括提交编码、元数据、补算与重试。即使所有模型文件都能跳过，首次执行同步也会写入目标 `.sync/`。额外文件会保留并导致严格核验失败。分批、创建私有仓和覆盖指定冲突的操作见[同步命令](docs/modelscope-io.md)。
 
-**同一目标分支同时只允许一个发布进程。** `--single-writer` 表示已确认没有其他进程或人员写这个分支。一个进程可以用 `--workers 4` 并行传文件。中断后按原计划进行[文件级续传](docs/sync.md#文件级续传)，已提交的批次先核对，完整上传的对象确认可用后复用，未传完的文件从头重传。
+### 同步中断后
 
-示例中两份文件合计 12,069 字节。`--transfer-budget` 限制本次 apply 为传输读取的源文件字节，每次尝试前按文件大小预留，包含内联文件和重试。设为 0 可只尝试复用、跳过或发布空文件，仍可能写入锁和提交。预算不足时先查看 status。摘要补算由 `--hash-budget` 单独控制。
+**同一目标分支同时只允许一个发布进程。** 一个进程可用 `--workers 4` 并行传文件。普通 `sync` 遇到已有锁就停止。以下命令假定凭据已加载到当前环境。若使用 `.env`，请沿用上面的 `uv run --no-sync --env-file .env` 前缀。先运行 `ms-io sync status sync__test.json`，确认旧进程已停止且 `lock.matches_plan` 为 true，再按目的选择一项操作。
 
-若需创建私有仓，规划时加 `--create-private --license Apache-2.0`，许可须与所选源匹配。站点可能自动创建 README.md 和 .gitattributes。此时首次 apply 会停止，应以实际仓库重新规划，去掉建仓选项。
+| 目的 | 命令 | 结果 |
+|---|---|---|
+| 继续原计划 | `ms-io sync sync__test.json --resume` | 接管锁，按已提交批次恢复，严格核验成功后自动解锁 |
+| 终止本次同步 | `ms-io sync sync__test.json --abort` | 只移除这份计划的锁，已提交文件和旧成功基线保留。下一位写者重新生成计划 |
+
+恢复和终止都要求存在匹配的锁。自动化脚本可加 `--run-id RUN_ID` 指定刚刚查询到的 `lock.run_id`，持有者变化时命令会停止。`--abort` 不会关闭另一台机器上的进程。HTTP 提交仍有[并发限制](docs/sync.md#http-发布的单写者约束)。
+
+[文件级续传](docs/sync.md#文件级续传)先核对已提交的批次，完整上传的对象重新确认可用后复用，未传完的文件从头重传。
+
+### 同步预算与仓库选项
+
+示例中两份文件合计 12,069 字节。`--transfer-budget` 限制本次同步为传输读取的源文件字节，每次尝试前按文件大小预留，包含内联文件和重试。设为 0 可只尝试复用、跳过或发布空文件，仍可能写入锁和提交。预算不足时先查看 `sync status`。摘要补算由 `--hash-budget` 单独控制。
+
+若需创建私有仓，规划时加 `--create-private --license Apache-2.0`，许可须与所选源匹配。站点可能自动创建 README.md 和 .gitattributes。此时首次同步会停止，应以实际仓库重新规划，去掉建仓选项。
 
 在中国站私有仓实测时，LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。部分 LFS 路径会触发平台向 .gitattributes 追加规则。默认遇到范围外变化即停止。确需接受时，规划时排除该文件并显式使用 `--allow-lfs-attributes`。仅允许本批 LFS 路径的精确追加，详见[实测记录](docs/s0.md)。普通文本可能被平台转换换行，严格核验仍以源原始字节为准。
 
 ## 从 ms-ipv6 迁移
 
-新发行包和命令为 `ms-io`，Python 包为 `ms_io`。此分支从源码安装，不提供旧命令别名。原 `plan` 改为 `plan download`，原 `download` 改为 `apply`，DNS 子命令仍用 `test`。旧版 v1 下载计划可直接用于 show、test 和 apply。
+新发行包和命令为 `ms-io`，Python 包为 `ms_io`。从源码安装后，用 `download plan` 生成下载计划，用 `download` 执行下载。旧版 v1 下载计划可直接用于 `show`、`download test` 和 `download`。同步使用 `sync plan` 和 `sync`，两个执行入口各自校验计划类型。
 
-新计划包含 `kind=download`、`schema_version=1`、源 URI 和内容摘要 `plan_id`。只执行可信来源的计划，摘要用于检错。下载仍使用 master，未固定 Git 提交。需要追踪变更时重新生成计划。带查询参数的 CDN 直链只记录主机名，执行时重新获取，私有仓库需在执行环境配置凭据。任一文件下载失败时 apply 返回非零退出码。
+新计划包含 `kind=download`、`schema_version=1`、源 URI 和内容摘要 `plan_id`。只执行可信来源的计划，摘要用于检错。下载仍使用 master，未固定 Git 提交。需要追踪变更时重新生成计划。带查询参数的 CDN 直链只记录主机名，执行时重新获取，私有仓库需在执行环境配置凭据。任一文件下载失败时 download 返回非零退出码。
 
 ## 生成计划
 
 ```text
-ms-io plan download [auto|model|dataset] <repo_id> [选项]
+ms-io download plan [auto|model|dataset] <repo_id> [选项]
 ```
 
 仓库可写为 `ms://owner/repo` 或 `owner/repo`。省略类型时，分别查询模型和数据集元数据。只有一种类型可访问时自动选定；两种类型均可访问时，提示手动指定。仓库不存在或不可见时提示检查 ID、站点和权限；网络、认证或服务错误直接报错。
@@ -95,8 +111,8 @@ ms-io plan download [auto|model|dataset] <repo_id> [选项]
 原有手动指定方式继续有效：
 
 ```bash
-ms-io plan download model Qwen/Qwen3-0.6B
-ms-io plan download dataset tencent-community/CL-bench
+ms-io download plan model Qwen/Qwen3-0.6B
+ms-io download plan dataset tencent-community/CL-bench
 ```
 
 | 选项 | 说明 |
@@ -110,7 +126,7 @@ ms-io plan download dataset tencent-community/CL-bench
 过滤规则区分大小写，按远端仓库的 `/` 路径匹配。目录模式可写为 `weights/`，文件模式可写为 `*.safetensors`：
 
 ```bash
-ms-io plan download ms://Qwen/Qwen3-0.6B --allow-pattern "*.safetensors" --ignore-pattern "*.tmp" --output weights.json
+ms-io download plan ms://Qwen/Qwen3-0.6B --allow-pattern "*.safetensors" --ignore-pattern "*.tmp" --output weights.json
 ```
 
 认证优先级为：`--token`、环境变量 `MODELSCOPE_API_TOKEN`、Hub 客户端保存的凭据。公开仓库无需登录。可通过 `MODELSCOPE_ENDPOINT` 指定站点，例如 `https://modelscope.cn` 或 `https://modelscope.ai`。
@@ -120,7 +136,7 @@ Token 用于仓库查询和直链探测，不写入计划文件。后续下载�
 ## 执行下载
 
 ```text
-ms-io apply <plan.json> --local-dir <DIR> [选项]
+ms-io download <plan.json> --local-dir <DIR> [选项]
 ```
 
 | 选项 | 说明 |
@@ -134,11 +150,11 @@ ms-io apply <plan.json> --local-dir <DIR> [选项]
 | `--allow-raw-direct` | 直接下载 raw URL，跳过 AAAA 检查和 IPv6 强制 |
 | `-v, --verbose` | 输出详细日志 |
 
-重新执行时默认跳过已有目标文件；未完成文件从头下载。下载内容先写入 `.part` 临时文件，校验通过后替换目标文件。
+重新执行时默认跳过已有目标文件。未完成文件从头下载。下载内容先写入 `.part` 临时文件，校验通过后替换目标文件。
 
 ```bash
-ms-io apply weights.json --local-dir ./weights --workers 8 --timeout 120
-ms-io apply weights.json --local-dir ./weights --overwrite
+ms-io download weights.json --local-dir ./weights --workers 8 --timeout 120
+ms-io download weights.json --local-dir ./weights --overwrite
 ```
 
 ## IPv6 与 DNS
@@ -152,18 +168,18 @@ ms-io apply weights.json --local-dir ./weights --overwrite
 
 `--raw-dns` 支持 `auto`、`system`、`aliyun`、`tencent`、`cloudflare`、`google`、`quad9` 和自定义 DNS 地址。`auto` 按阿里云、腾讯云、Cloudflare、Google、Quad9 的内置地址顺序探测，找到第一个可返回 AAAA 的 DNS 后停止。
 
-`test` 子命令只检查 raw 域名解析，不下载文件。默认测试所有内置 DNS 和系统解析；相同域名会合并处理：
+`download test` 只检查 raw 域名解析，不下载文件。默认测试所有内置 DNS 和系统解析，相同域名会合并处理。
 
 ```bash
-ms-io test weights.json
-ms-io test weights.json --raw-dns auto
-ms-io test weights.json --raw-dns aliyun --raw-dns system
+ms-io download test weights.json
+ms-io download test weights.json --raw-dns auto
+ms-io download test weights.json --raw-dns aliyun --raw-dns system
 ```
 
 如果接受使用 raw URL 直接连接，可显式开启：
 
 ```bash
-ms-io apply weights.json --local-dir ./weights --allow-raw-direct
+ms-io download weights.json --local-dir ./weights --allow-raw-direct
 ```
 
 该选项会在下载前输出提示，并解除 raw 文件的 IPv6 强制。
@@ -172,7 +188,7 @@ ms-io apply weights.json --local-dir ./weights --allow-raw-direct
 
 | 情况 | 处理 |
 | --- | --- |
-| 自动识别提示类型歧义 | 使用 `plan download model <repo_id>` 或 `plan download dataset <repo_id>` |
+| 自动识别提示类型歧义 | 使用 `download plan model <repo_id>` 或 `download plan dataset <repo_id>` |
 | 仓库不存在或不可见 | 核对 ID、站点、token 及仓库权限 |
 | raw 域名没有 AAAA | 尝试指定 DNS；接受直接连接时使用 `--allow-raw-direct` |
 | 解析成功但 IPv6 连接失败 | 检查本机 IPv6 出口，使用 `-v` 查看连接日志 |
@@ -183,10 +199,13 @@ ms-io apply weights.json --local-dir ./weights --allow-raw-direct
 查看完整参数或版本：
 
 ```bash
-ms-io plan download --help
-ms-io apply --help
+ms-io download plan --help
+ms-io download --help
+ms-io sync plan --help
+ms-io sync --help
+ms-io sync status --help
 ms-io show --help
-ms-io test --help
+ms-io download test --help
 ms-io --version
 ```
 

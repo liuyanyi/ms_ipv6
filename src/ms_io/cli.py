@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""
-Command Line Interface for ModelScope IO Download Assistant
-"""
+"""Plan and run ModelScope downloads and HF → MS syncs."""
 
 import argparse
 import json
 import sys
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import httpx
 from loguru import logger
@@ -24,197 +24,250 @@ from .sync.snapshot import DEFAULT_HASH_BUDGET, inspect_target, plan_from_sites
 from .utils import setup_logging
 
 
-def create_parser() -> argparse.ArgumentParser:
-    """创建命令行参数解析器，允许全局参数置于子命令之前或之后。"""
-    # 公共父解析器：仅包含通用日志选项
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--verbose", "-v", action="store_true", help="启用详细日志输出")
+class _CommandParser(argparse.ArgumentParser):
+    """Dispatch an explicit subcommand or execute a plan file by default."""
 
-    # 主解析器不再包含公共参数，禁止在子命令前书写全局选项
-    parser = argparse.ArgumentParser(
-        description="ModelScope IO 下载与模型同步",
-        prog="ms-io",
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        kwargs.setdefault("formatter_class", argparse.RawDescriptionHelpFormatter)
+        super().__init__(*args, **kwargs)
+        self.operations: dict[str, argparse.ArgumentParser] = {}
+
+    def add_operation(
+        self, name: str, parent: argparse.ArgumentParser, description: str
+    ) -> argparse.ArgumentParser:
+        """Register a nested command and include it in the group's help."""
+        parser = argparse.ArgumentParser(
+            prog=f"{self.prog} {name}",
+            parents=[parent],
+            description=description,
+            allow_abbrev=False,
+        )
+        parser.set_defaults(operation=name)
+        self.operations[name] = parser
+        self.epilog = "子命令\n" + "\n".join(
+            f"  {op.prog:<22} {op.description}" for op in self.operations.values()
+        )
+        return parser
+
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: Any = None
+    ) -> tuple[Any, list[str]]:
+        """Only a leading command name is reserved. Use ./name for a literal path."""
+        argv = list(sys.argv[1:] if args is None else args)
+        if argv and argv[0] in self.operations:
+            return self.operations[argv[0]].parse_known_args(argv[1:], namespace)
+        return super().parse_known_args(argv, namespace)
+
+
+def _planner(
+    command: _CommandParser, common: argparse.ArgumentParser, description: str
+) -> argparse.ArgumentParser:
+    parser = command.add_operation("plan", common, description)
+    parser.add_argument(
+        "--allow-pattern", action="append", help="包含的路径通配模式，可重复"
     )
-
-    parser.add_argument("--version", action="version", version=f"ms-io {__version__}")
-
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    # 子命令：plan（生成下载计划）——不支持配置 IPv6
-    plans = subparsers.add_parser("plan", help="生成计划").add_subparsers(
-        dest="kind", required=True
+    parser.add_argument(
+        "--ignore-pattern", action="append", help="排除的路径通配模式，可重复，排除优先"
     )
-    plan_parser = plans.add_parser(
-        "download", parents=[common], help="生成 ModelScope 下载计划"
-    )
-    plan_parser.add_argument(
+    return parser
+
+
+def _download_options(command: _CommandParser, common: argparse.ArgumentParser) -> None:
+    plan = _planner(command, common, "生成 ModelScope 下载计划")
+    plan.add_argument(
         "repo_type",
         nargs="?",
         default="auto",
         choices=["auto", "model", "dataset"],
-        help="仓库类型，省略时自动识别；可指定 model 或 dataset",
+        help="仓库类型，省略时自动识别",
     )
-    plan_parser.add_argument("repo_id", help="ms://owner/repo 或 owner/repo")
-    plan_parser.add_argument(
-        "-o",
-        "--output",
-        required=False,
-        help="计划文件输出路径（.json）。未提供时，默认输出到 repo_type__<repo_id替换为__>.json",
+    plan.add_argument("repo_id", help="ms://owner/repo 或 owner/repo")
+    plan.add_argument(
+        "-o", "--output", help="计划文件路径，默认按仓库类型和仓库 ID 命名"
     )
-    plan_parser.add_argument(
-        "--token",
-        required=False,
-        help="ModelScope API token（可选）。默认使用 MODELSCOPE_API_TOKEN 或 Hub 客户端保存的凭据",
+    plan.add_argument(
+        "--token", help="默认使用 MODELSCOPE_API_TOKEN 或 Hub 客户端保存的凭据"
     )
-    plan_parser.add_argument(
-        "--allow-pattern",
+
+    test = command.add_operation("test", common, "测试下载计划的 AAAA 解析")
+    test.add_argument("plan_file", help="下载计划 JSON")
+    test.add_argument(
+        "--raw-dns",
         action="append",
-        help="允许下载的通配模式，可多次使用，例如 --allow-pattern 'weights/*'",
-    )
-    plan_parser.add_argument(
-        "--ignore-pattern",
-        action="append",
-        help="忽略下载的通配模式，可多次使用，例如 --ignore-pattern '*.tmp'",
+        help="指定测试 DNS，可重复，未指定时测试全部内置 DNS",
     )
 
-    sync = plans.add_parser(
-        "sync", parents=[common], help="生成只读的 HF → MS 模型同步计划"
-    )
-    sync.add_argument("source", help="hf://owner/repo")
-    sync.add_argument("target", help="ms://owner/repo")
-    sync.add_argument("-o", "--output", required=True)
-    sync.add_argument("--revision", help="源分支、标签或完整提交")
-    sync.add_argument("--target-revision", help="目标分支")
-    sync.add_argument("--allow-pattern", action="append")
-    sync.add_argument("--ignore-pattern", action="append")
-    sync.add_argument(
-        "--overwrite-path", action="append", help="允许覆盖指定冲突路径，可重复"
-    )
-    sync.add_argument(
-        "--create-private",
-        action="store_true",
-        help="允许 apply 创建确认不存在的私有目标",
-    )
-    sync.add_argument(
-        "--license", dest="license_id", help="创建私有仓时的许可标识，需与源许可相符"
-    )
-    sync.add_argument(
-        "--allow-lfs-attributes",
-        action="store_true",
-        help="允许 MS 在范围外的 .gitattributes 末尾为本批 LFS 路径追加精确规则",
-    )
-    sync.add_argument(
-        "--allow-batches", action="store_true", help="允许分批发布，中间版本可见"
-    )
-    sync.add_argument("--timeout", type=int, default=60)
-    sync.add_argument(
-        "--hash-budget",
-        type=int,
-        default=DEFAULT_HASH_BUDGET,
-        help="规划时两端补算摘要的总字节预算，默认 16 MiB",
-    )
-
-    for command, help_text in (
-        ("status", "只读同步进度"),
-        ("verify", "独立核验同步目标"),
-    ):
-        check = subparsers.add_parser(command, parents=[common], help=help_text)
-        check.add_argument("plan_file")
-        check.add_argument("--timeout", type=int, default=60)
-        if command == "verify":
-            check.add_argument(
-                "--hash-budget",
-                type=int,
-                default=DEFAULT_HASH_BUDGET,
-                help="补算摘要的总字节预算",
-            )
-            check.add_argument(
-                "--rehash",
-                action="store_true",
-                help="忽略平台摘要，预算不足的文件标为不可核验",
-            )
-
-    show = subparsers.add_parser("show", help="离线审阅计划")
-    show.add_argument("plan_file")
-
-    # 子命令：apply（根据计划下载）——raw 文件默认强制 IPv6
-    dl_parser = subparsers.add_parser(
-        "apply", parents=[common], help="执行下载计划或同步计划"
-    )
-    dl_parser.add_argument(
+    command.add_argument("plan_file", help="下载计划 JSON")
+    command.add_argument("--local-dir", required=True, help="文件保存的本地根目录")
+    command.add_argument("--workers", type=int, default=4, help="下载线程数，默认 4")
+    command.add_argument(
         "--allow-raw-direct",
         action="store_true",
         help="raw_url 跳过 AAAA 检查和 IPv6 强制，直接下载",
     )
-    dl_parser.add_argument(
+    command.add_argument(
         "--raw-dns",
         default="auto",
-        help="raw_url AAAA 解析使用的 DNS：auto/system/aliyun/tencent/cloudflare/google/quad9 或自定义DNS地址，默认 auto",
+        help="auto/system/aliyun/tencent/cloudflare/google/quad9 或自定义 DNS 地址，默认 auto",
     )
-    dl_parser.add_argument("plan_file", help="计划文件路径（.json）")
-    dl_parser.add_argument("--local-dir", help="文件保存的本地根目录（下载必填）")
-    dl_parser.add_argument(
-        "--workers", type=int, help="并发线程数，下载默认 4，同步默认 1"
+    command.add_argument("--overwrite", action="store_true", help="覆盖已存在文件")
+    command.add_argument(
+        "--no-skip-existing", action="store_true", help="不跳过已存在文件"
     )
-    dl_parser.add_argument(
-        "--single-writer",
+
+
+def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> None:
+    plan = _planner(command, request, "只读生成 HF → MS 模型同步计划")
+    plan.add_argument("source", help="hf://owner/repo")
+    plan.add_argument("target", help="ms://owner/repo")
+    plan.add_argument("-o", "--output", required=True, help="输出同步计划 JSON")
+    plan.add_argument("--revision", help="源分支、标签或完整提交")
+    plan.add_argument("--target-revision", help="目标分支")
+    plan.add_argument(
+        "--overwrite-path", action="append", help="允许覆盖指定冲突路径，可重复"
+    )
+    plan.add_argument(
+        "--create-private",
         action="store_true",
-        help="确认只有本次同步会写目标分支。可用 --workers 并行传文件",
+        help="允许执行同步时创建确认不存在的私有目标",
     )
-    locks = dl_parser.add_mutually_exclusive_group()
-    locks.add_argument(
-        "--take-over",
-        metavar="RUN_ID",
-        help="确认旧进程已停止后接管本计划的锁，按文件恢复，未传完的文件从头重传",
+    plan.add_argument(
+        "--license", dest="license_id", help="创建私有仓时的许可标识，需与源许可相符"
     )
-    locks.add_argument(
-        "--release-lock",
-        metavar="RUN_ID",
-        help="放弃已停止的本次同步，仅移除对应锁，保留文件和旧基线",
+    plan.add_argument(
+        "--allow-lfs-attributes",
+        action="store_true",
+        help="允许 MS 在范围外的 .gitattributes 末尾为本批 LFS 路径追加精确规则",
     )
-    dl_parser.add_argument(
-        "--hash-budget", type=int, help="同步核验补算摘要字节预算，默认 16 MiB"
+    plan.add_argument(
+        "--allow-batches", action="store_true", help="允许分批发布，中间版本可见"
     )
-    dl_parser.add_argument(
+    plan.add_argument(
+        "--hash-budget",
+        type=int,
+        default=DEFAULT_HASH_BUDGET,
+        metavar="BYTES",
+        help="两端仅补算普通 Git 文件摘要，共用字节预算，默认 16 MiB",
+    )
+
+    status = command.add_operation(
+        "status",
+        request,
+        "只读核对目标文件与计划，列出差异和锁。文件一致返回 0，有差异或无法核验返回 2。",
+    )
+    status.add_argument("plan_file", help="同步计划 JSON")
+    status.add_argument(
+        "--hash-budget",
+        type=int,
+        default=DEFAULT_HASH_BUDGET,
+        metavar="BYTES",
+        help="仅补算目标普通 Git 文件摘要，默认 16 MiB。LFS 文件只用平台摘要",
+    )
+    status.add_argument(
+        "--rehash",
+        action="store_true",
+        help="重新读取普通 Git 文件计算 SHA-256，预算不足的普通文件标为不可核验",
+    )
+
+    command.add_argument("plan_file", help="同步计划 JSON")
+    command.add_argument("--workers", type=int, help="并行传输线程数，默认 1")
+    command.add_argument(
+        "--hash-budget",
+        type=int,
+        metavar="BYTES",
+        help="仅补算普通 Git 文件摘要，核验字节预算默认 16 MiB",
+    )
+    command.add_argument(
         "--transfer-budget",
         type=int,
         metavar="BYTES",
-        help="同步 apply 的源内容读取预算，含内联和重试，每次按整文件预留。0 仅允许零字节或复用",
+        help="本次源内容读取预算，含内联和重试。0 仅允许空文件或复用",
     )
-    dl_parser.add_argument("--overwrite", action="store_true", help="覆盖已存在文件")
-    dl_parser.add_argument(
-        "--no-skip-existing",
+    locks = command.add_argument_group(
+        "中断处理", "先用 ms-io sync status 核对锁，确认旧进程已停止。"
+    )
+    mode = locks.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--resume", action="store_true", help="接管本计划的锁并按文件恢复"
+    )
+    mode.add_argument(
+        "--abort",
         action="store_true",
-        help="不跳过已存在文件（与 --overwrite 互斥时以覆盖为准）",
+        help="终止本计划并移除锁，保留已提交文件和旧基线",
     )
-    dl_parser.add_argument(
+    locks.add_argument(
+        "--run-id",
+        help="恢复或终止时可指定 sync status 中的 lock.run_id，持有者变化时停止",
+    )
+
+
+def create_parser() -> argparse.ArgumentParser:
+    """Build independent plan and execution options for each operation."""
+    common = _CommandParser(add_help=False)
+    common.add_argument("--verbose", "-v", action="store_true", help="启用详细日志输出")
+    request = _CommandParser(add_help=False, parents=[common])
+    request.add_argument(
         "--timeout", type=int, default=60, help="HTTP 超时秒数，默认 60"
     )
 
-    # 子命令：test（测试 raw_url DNS AAAA 解析）
-    test_parser = subparsers.add_parser(
-        "test", parents=[common], help="测试计划中 raw_url 的 AAAA 解析"
+    parser = argparse.ArgumentParser(
+        description="ModelScope IO 下载与模型同步",
+        prog="ms-io",
+        allow_abbrev=False,
+        epilog="先用 ms-io download plan 或 ms-io sync plan 生成计划，再用对应命令执行。",
     )
-    test_parser.add_argument("plan_file", help="计划文件路径（.json）")
-    test_parser.add_argument(
-        "--raw-dns",
-        action="append",
-        help="指定测试 DNS，可多次使用，支持 auto/system/aliyun/tencent/cloudflare/google/quad9 或自定义DNS地址；未指定时测试全部内置DNS",
+    parser.add_argument("--version", action="version", version=f"ms-io {__version__}")
+    parser.set_defaults(operation="run")
+    commands = parser.add_subparsers(
+        dest="command", required=True, parser_class=_CommandParser
     )
 
-    # 子命令：version（显示版本信息）
-    subparsers.add_parser("version", help="显示 ms-io 版本")
+    download = commands.add_parser(
+        "download",
+        parents=[request],
+        help="下载到本地，生成计划或测试 DNS",
+        description="执行下载计划。用 download plan 生成计划，用 download test 检查 DNS。",
+    )
+    _download_options(download, common)
 
+    sync = commands.add_parser(
+        "sync",
+        parents=[request],
+        help="同步模型到 ModelScope，生成计划或核对目标文件",
+        description="执行同步计划，目标分支有锁时停止。用 sync status 只读核对文件和锁。",
+    )
+    _sync_options(sync, request)
+
+    show = commands.add_parser("show", help="离线审阅下载或同步计划")
+    show.add_argument("plan_file")
+    commands.add_parser("version", help="显示 ms-io 版本")
     return parser
 
 
-def _sync(args: argparse.Namespace, plan: dict | None = None) -> None:
-    """Dispatch sync commands after validation, before creating download clients."""
-    if args.command == "show":
-        sync_plan.show(sync_plan.validate_plan(plan or {}))
-        return
+def _validate_options(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    workers = getattr(args, "workers", None)
+    if getattr(args, "timeout", 1) < 1 or (workers is not None and workers < 1):
+        parser.error("--workers 和 --timeout 必须为正整数")
+    if (getattr(args, "hash_budget", 0) or 0) < 0:
+        parser.error("--hash-budget 不得为负")
+    if (getattr(args, "transfer_budget", 0) or 0) < 0:
+        parser.error("--transfer-budget 不得为负")
+    if args.command == "sync" and args.operation == "run":
+        if args.run_id is not None and not (args.resume or args.abort):
+            parser.error("--run-id 只能与 --resume 或 --abort 一起使用")
+        if args.abort and any(
+            v is not None for v in (workers, args.hash_budget, args.transfer_budget)
+        ):
+            parser.error("--abort 只移除锁，不接受并发或传输、核验预算选项")
+
+
+def _sync(args: argparse.Namespace) -> None:
+    """Keep planning, execution and read-only checks separate."""
     with httpx.Client(timeout=args.timeout) as client:
-        if args.command == "plan":
+        if args.operation == "plan":
             hf = HuggingFace(client, args.source)
             ms = ModelScope(client, args.target)
             result = plan_from_sites(
@@ -237,19 +290,11 @@ def _sync(args: argparse.Namespace, plan: dict | None = None) -> None:
             )
             sync_plan.show(result)
             return
-        plan = sync_plan.validate_plan(plan or {})
+
+        plan = sync_plan.validate_plan(read_plan(args.plan_file))
         hf = HuggingFace(client, plan["source"]["uri"])
         ms = ModelScope(client, plan["target"]["uri"])
-        check_sites(hf, ms, plan)
-        if args.command == "apply":
-            if (
-                args.local_dir is not None
-                or args.raw_dns != "auto"
-                or args.overwrite
-                or args.no_skip_existing
-                or args.allow_raw_direct
-            ):
-                raise ValueError("同步计划不接受下载选项")
+        if args.operation == "run":
             executor = Executor(
                 hf,
                 ms,
@@ -260,133 +305,105 @@ def _sync(args: argparse.Namespace, plan: dict | None = None) -> None:
                 if args.hash_budget is not None
                 else DEFAULT_HASH_BUDGET,
             )
-            if args.release_lock is not None:
-                print(
-                    json.dumps(
-                        executor.release(
-                            args.release_lock, single_writer=args.single_writer
-                        )
-                    )
-                )
-                return
             try:
-                report = executor.run(
-                    single_writer=args.single_writer, take_over=args.take_over
-                )
+                if args.abort:
+                    print(json.dumps(executor.abort(expected_run_id=args.run_id)))
+                    return
+                report = executor.run(resume=args.resume, expected_run_id=args.run_id)
             except (ValueError, OSError, KeyboardInterrupt) as error:
-                partial = {
-                    "plan_id": plan["plan_id"],
-                    "incomplete": True,
-                    **executor.transfer.metrics.report(),
-                }
-                print(json.dumps(partial), file=sys.stderr)
+                # An existing lock can reject this command before it attempts any write.
+                transfer = getattr(executor, "transfer", None)
+                if transfer is not None and transfer.metrics.commit_bytes:
+                    partial = {
+                        "plan_id": plan["plan_id"],
+                        "incomplete": True,
+                        **transfer.metrics.report(),
+                    }
+                    print(json.dumps(partial), file=sys.stderr)
                 if isinstance(error, KeyboardInterrupt):
                     raise SystemExit(130) from None
                 raise
         else:
+            check_sites(hf, ms, plan)
             report = inspect_target(
-                ms,
-                plan,
-                hash_budget=getattr(args, "hash_budget", 0),
-                rehash=getattr(args, "rehash", False),
+                ms, plan, hash_budget=args.hash_budget, rehash=args.rehash
             )
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        if args.command != "status" and not report["verified"]:
+        if not report["verified"]:
             raise SystemExit(2)
 
 
-def main() -> None:
-    """主入口点"""
-    parser = create_parser()
-    args = parser.parse_args()
-
-    if getattr(args, "timeout", 1) < 1 or (
-        args.command == "apply" and args.workers is not None and args.workers < 1
-    ):
-        parser.error("--workers 和 --timeout 必须为正整数")
-    if (getattr(args, "hash_budget", 0) or 0) < 0:
-        parser.error("--hash-budget 不得为负")
-    if (getattr(args, "transfer_budget", 0) or 0) < 0:
-        parser.error("--transfer-budget 不得为负")
-
-    # --verbose 控制日志级别（DEBUG）
-    enable_debug = bool(getattr(args, "verbose", False))
-    # 在 apply 子命令下启用 tqdm 兼容的日志 sink，避免覆盖进度条
-    setup_logging(enable_debug, use_tqdm=(args.command == "apply"))
-
-    if args.command == "version":
-        logger.info(f"ms-io {__version__}")
-        return
-
-    try:
-        if args.command == "plan" and args.kind == "sync":
-            return _sync(args)
-        if args.command in ("show", "status", "verify", "apply"):
-            if args.command != "apply" or Path(args.plan_file).is_file():
-                data = read_plan(args.plan_file)
-                if data.get("kind") == "sync" or args.command in ("status", "verify"):
-                    return _sync(args, data)
-            if args.command == "show":
-                return show_plan(args.plan_file)
-            if (
-                not args.local_dir
-                or args.take_over is not None
-                or args.release_lock is not None
-                or args.single_writer
-                or args.hash_budget is not None
-                or args.transfer_budget is not None
-            ):
-                parser.error("下载计划需要 --local-dir 且不接受同步选项")
-    except (ValueError, OSError) as e:
-        logger.error("计划或执行失败: {}", e)
-        raise SystemExit(1) from None
-
-    downloader = ModelScopeDownloader(use_ipv4=(args.command == "apply"))
-
-    if args.command == "plan":
+def _download(args: argparse.Namespace) -> None:
+    downloader = ModelScopeDownloader(use_ipv4=args.operation == "run")
+    if args.operation == "plan":
         try:
             plan_path = downloader.generate_plan(
                 repo_type=args.repo_type,
                 repo_id=repository_id(args.repo_id),
                 output=args.output,
-                token=getattr(args, "token", None),
+                token=args.token,
                 allow_pattern=args.allow_pattern,
                 ignore_pattern=args.ignore_pattern,
             )
         except (HubError, ValueError, OSError) as e:
-            logger.error("计划生成失败: {}", e)
+            logger.error("计划生成失败 {}", e)
             raise SystemExit(1) from None
-        logger.info(f"下载计划已生成: {plan_path}")
-    elif args.command == "apply":
+        logger.info("下载计划已生成 {}", plan_path)
+    elif args.operation == "run":
         try:
             summary = downloader.download_from_plan(
                 args.plan_file,
                 local_dir=args.local_dir,
-                workers=args.workers or 4,
+                workers=args.workers,
                 overwrite=args.overwrite,
                 skip_existing=not args.no_skip_existing,
                 timeout=args.timeout,
                 allow_raw_direct=args.allow_raw_direct,
                 raw_dns=args.raw_dns or "auto",
             )
-        except Exception as e:  # noqa: BLE001
-            logger.error("下载失败: {}", e)
+        except Exception as e:
+            logger.error("下载失败 {}", e)
             raise SystemExit(1) from None
         logger.info(
-            "下载结果: total={total}, success={success}, skipped={skipped}, failed={failed}".format(
+            "下载结果 total={total}, success={success}, skipped={skipped}, failed={failed}".format(
                 **summary
             )
         )
         if summary["failed"]:
             raise SystemExit(1)
-    elif args.command == "test":
+    elif args.operation == "test":
         try:
-            downloader.test_raw_dns_from_plan(
-                args.plan_file,
-                raw_dns=args.raw_dns,
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.error("DNS测试失败: {}", e)
+            downloader.test_raw_dns_from_plan(args.plan_file, raw_dns=args.raw_dns)
+        except Exception as e:
+            logger.error("DNS 测试失败 {}", e)
+            raise SystemExit(1) from None
+
+
+def main() -> None:
+    """Execute only the requested operation, regardless of the input file name."""
+    parser = create_parser()
+    args = parser.parse_args()
+    _validate_options(parser, args)
+    setup_logging(
+        verbose=getattr(args, "verbose", False),
+        use_tqdm=args.command == "download" and args.operation == "run",
+    )
+    if args.command == "version":
+        logger.info(f"ms-io {__version__}")
+    elif args.command == "download":
+        _download(args)
+    else:
+        try:
+            if args.command == "show":
+                plan = read_plan(args.plan_file)
+                if plan.get("kind") == "sync":
+                    sync_plan.show(sync_plan.validate_plan(plan))
+                else:
+                    show_plan(args.plan_file)
+            else:
+                _sync(args)
+        except (ValueError, OSError) as e:
+            print(f"{args.command} 失败 {e}", file=sys.stderr)
             raise SystemExit(1) from None
 
 

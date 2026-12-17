@@ -44,7 +44,7 @@ def test_attributes_requires_review_and_out_of_scope(peer, monkeypatch):
     approved = plan_from_sites(hf, ms, allow=["vocab.json"], allow_lfs_attributes=True)
     assert plan["plan_id"] != approved["plan_id"]
     with pytest.raises(ValueError, match="gitattributes"):
-        Executor(hf, ms, plan).run(single_writer=True)
+        Executor(hf, ms, plan).run()
     assert STATE not in hub.files() and LOCK in hub.files()
 
 
@@ -59,13 +59,13 @@ def test_exact_append_takeover_and_success_replay(peer, monkeypatch):
 
     monkeypatch.setattr(runner, "_verify", stop)
     with pytest.raises(KeyboardInterrupt):
-        runner.run(single_writer=True)
+        runner.run()
     assert hub.files()[ATTRIBUTES] == ORIGINAL + RULE
     lock = json.loads(hub.files()[LOCK])
     assert lock["completed"] == 1
-    report = Executor(hf, ms, plan).run(single_writer=True, take_over=lock["run_id"])
+    report = Executor(hf, ms, plan).run(resume=True, expected_run_id=lock["run_id"])
     assert report["verified"] and report["read_bytes"] == 0
-    replay = Executor(hf, ms, plan).run(single_writer=True)
+    replay = Executor(hf, ms, plan).run()
     assert replay["verified"] and replay["commit_bytes"] == 0
 
 
@@ -85,11 +85,11 @@ def test_attributes_never_masks_unplanned_mutation(peer, monkeypatch, new, unrel
     hf, ms, hub = attributes_peer(peer, monkeypatch, new, unrelated=unrelated)
     plan = plan_from_sites(hf, ms, allow=["vocab.json"], allow_lfs_attributes=True)
     with pytest.raises(ValueError, match="gitattributes"):
-        Executor(hf, ms, plan).run(single_writer=True)
+        Executor(hf, ms, plan).run()
     assert STATE not in hub.files()
     lock = json.loads(hub.files()[LOCK])
     with pytest.raises(ValueError, match="gitattributes|范围外"):
-        Executor(hf, ms, plan).run(single_writer=True, take_over=lock["run_id"])
+        Executor(hf, ms, plan).run(resume=True, expected_run_id=lock["run_id"])
 
 
 def test_delayed_branch_head_only_polls_metadata(peer, monkeypatch):
@@ -120,7 +120,7 @@ def test_delayed_branch_head_only_polls_metadata(peer, monkeypatch):
     monkeypatch.setattr(ms, "head", head)
     monkeypatch.setattr(ms, "tree", tree)
     monkeypatch.setattr("ms_io.sync.execute.time.sleep", polls.append)
-    result = Executor(hf, ms, plan).run(single_writer=True)
+    result = Executor(hf, ms, plan).run()
     assert result["verified"] and result["commit_polls"] == 24
     assert result["commit_wait_seconds"] >= 0
     assert len(polls) == 24 and len(reads) == 5

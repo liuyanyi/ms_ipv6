@@ -911,7 +911,7 @@ class ModelScopeDownloader:
                 )
             if len(matches) > 1:
                 raise ValueError(
-                    f"仓库 {repo_id} 同时存在 model 和 dataset 类型，请使用 plan download model <repo_id> 或 plan download dataset <repo_id> 指定类型"
+                    f"仓库 {repo_id} 同时存在 model 和 dataset 类型，请使用 download plan model <repo_id> 或 download plan dataset <repo_id> 指定类型"
                 )
             repo_type, endpoint = next(iter(matches.items()))
             logger.info("自动识别仓库类型: {} ({})", repo_type, repo_id)

@@ -81,7 +81,7 @@ class Transfer:
             if self.transfer_budget is not None and total > self.transfer_budget:
                 raise ValueError(
                     f"本次传输预算不足，下一次尝试累计需 {total} 字节，"
-                    f"上限 {self.transfer_budget} 字节。请先用 status 核对进度和锁"
+                    f"上限 {self.transfer_budget} 字节。请先用 ms-io sync status 核对文件和锁"
                 )
             self.metrics.transfer_reserved_bytes = total
 

@@ -13,36 +13,51 @@ from ms_io.sync.snapshot import plan_from_sites
 
 from .hub import SOURCE, TARGET
 
+client_factory = httpx.Client
 
-def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, monkeypatch, capsys):
-    hub, client = peer
+
+@pytest.fixture
+def cli(peer, monkeypatch, capsys):
+    """Route every CLI invocation through a fresh connection to the same peer."""
+    hub, _ = peer
     monkeypatch.setattr(
         httpx, "Client", lambda **kw: client_factory(transport=httpx.MockTransport(hub))
     )
 
-    def invoke(*args):
+    def invoke(*args, exit_code=0):
         monkeypatch.setattr(sys, "argv", ["ms-io", *args])
-        main()
+        if exit_code:
+            with pytest.raises(SystemExit) as stopped:
+                main()
+            assert stopped.value.code == exit_code
+        else:
+            main()
         return capsys.readouterr().out
 
+    return invoke
+
+
+def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, cli, capsys):
+    hub, _ = peer
     path = str(tmp_path / "sync.json")
-    invoke("plan", "sync", SOURCE, TARGET, "-o", path)
+    cli("sync", "plan", SOURCE, TARGET, "-o", path)
     assert read_plan(path)["kind"] == "sync"
     hub.requests.clear()
-    assert "UNKNOWN" in invoke("show", path) and not hub.requests
-    assert json.loads(invoke("status", path))["missing"]
+    assert "UNKNOWN" in cli("show", path) and not hub.requests
+    initial = json.loads(cli("sync", "status", path, exit_code=2))
+    assert initial["missing"] and not initial["verified"]
+    assert all(
+        req.method == "GET" and req.url.host == "ms.test" for req in hub.requests
+    )
     with pytest.raises(SystemExit, match="2"):
-        invoke("verify", path)
-    capsys.readouterr()
-    with pytest.raises(SystemExit, match="1"):
-        invoke("apply", path, "--local-dir", "downloads")
+        cli("sync", path, "--local-dir", "downloads")
     capsys.readouterr()
     with pytest.raises(SystemExit, match="2"):
-        invoke("apply", path, "--single-writer", "--transfer-budget", "-1")
+        cli("sync", path, "--transfer-budget", "-1")
     capsys.readouterr()
     assert not hub.commits
     with pytest.raises(SystemExit, match="1"):
-        invoke("apply", path, "--single-writer", "--transfer-budget", "8")
+        cli("sync", path, "--transfer-budget", "8")
     failed = capsys.readouterr()
     partial = json.loads(
         next(line for line in failed.err.splitlines() if line.startswith("{"))
@@ -50,13 +65,13 @@ def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, monkeypatch, caps
     assert partial["incomplete"] and partial["transfer_reserved_bytes"] == 3
     assert partial["uploaded_bytes"] == 3 and partial["inline_bytes"] == 0
     assert "secret" not in failed.err and len(hub.commits) == 1
-    owner = json.loads(invoke("status", path))["lock"]["run_id"]
+    owner = json.loads(cli("sync", "status", path, exit_code=2))["lock"]["run_id"]
     result = json.loads(
-        invoke(
-            "apply",
+        cli(
+            "sync",
             path,
-            "--single-writer",
-            "--take-over",
+            "--resume",
+            "--run-id",
             owner,
             "--transfer-budget",
             "6",
@@ -65,15 +80,150 @@ def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, monkeypatch, caps
     assert result["verified"] and result["transfer_reserved_bytes"] == 6
     assert result["read_bytes"] == result["inline_bytes"] == 6
     assert result["uploaded_bytes"] == 0 and result["reused_bytes"] == 6
-    assert json.loads(invoke("verify", path, "--rehash"))["verified"]
+    hub.requests.clear()
+    verified = json.loads(
+        cli("sync", "status", path, "--rehash", "--hash-budget", "12")
+    )
+    assert verified["verified"] and verified["hash_bytes"] == 6
+    assert verified["evidence"] == {
+        "LICENSE": "computed",
+        "empty.txt": "computed",
+        "a.bin": "ms",
+        "same.bin": "ms",
+    }
+    assert verified["baseline_recorded"] and not verified["lock"]
+    assert not any(
+        req.url.params.get("FilePath", "").endswith(".bin") for req in hub.requests
+    )
+    assert all(
+        req.method == "GET" and req.url.host == "ms.test" for req in hub.requests
+    )
 
 
-client_factory = httpx.Client
+def test_status_checks_file_contents_and_bounds_git_reads(peer, tmp_path, cli):
+    hub, _ = peer
+    path = str(tmp_path / "sync.json")
+    cli("sync", "plan", SOURCE, TARGET, "-o", path)
+    cli("sync", path)
+    hub.requests.clear()
+    hub.no_digest = {"LICENSE"}
+    metadata = json.loads(
+        cli("sync", "status", path, "--hash-budget", "0", exit_code=2)
+    )
+    assert metadata["unverifiable"] == ["LICENSE"] and metadata["hash_bytes"] == 0
+    checked = json.loads(cli("sync", "status", path))
+    assert checked["verified"] and checked["hash_bytes"] == 6
+    hub.no_digest.add("a.bin")
+    missing = json.loads(cli("sync", "status", path, "--rehash", exit_code=2))
+    assert missing["unverifiable"] == ["a.bin"] and missing["hash_bytes"] == 6
+    assert missing["matched"] == 3 and missing["evidence"]["a.bin"] == "unknown"
+    assert all(
+        req.method == "GET" and req.url.host == "ms.test" for req in hub.requests
+    )
+    assert not any(req.url.params.get("FilePath") == "a.bin" for req in hub.requests)
+
+    hub.no_digest.clear()
+    hub.update({"a.bin": b"def", "LICENSE": None, "other": b"extra"})
+    changed = json.loads(cli("sync", "status", path, exit_code=2))
+    assert changed["missing"] == ["LICENSE"] and changed["extra"] == ["other"]
+    assert [m["path"] for m in changed["mismatch"]] == ["a.bin"]
+    assert not changed["baseline_recorded"] and not changed["verified"]
 
 
-def test_cli_keyboard_interrupt_reports_unconfirmed_bytes(
-    peer, tmp_path, monkeypatch, capsys
+def test_cli_abort_unlocks_for_new_plan_and_rejects_stale_recovery(
+    peer, tmp_path, cli, capsys
 ):
+    hub, _ = peer
+    path = str(tmp_path / "sync.json")
+    cli("sync", "plan", SOURCE, TARGET, "-o", path)
+    with pytest.raises(SystemExit, match="1"):
+        cli("sync", path, "--transfer-budget", "0")
+    capsys.readouterr()
+    original = json.loads(cli("sync", "status", path, exit_code=2))["lock"]
+    assert original["matches_plan"]
+    hub.requests.clear()
+    with pytest.raises(SystemExit, match="1"):
+        cli("sync", path)
+    err = capsys.readouterr().err
+    assert "sync status" in err and "--resume" in err and "--abort" in err
+    assert "incomplete" not in err
+    original_plan = read_plan(path)
+    with pytest.raises(SystemExit, match="1"):
+        cli("sync", "plan", SOURCE, TARGET, "--allow-pattern", "LICENSE", "-o", path)
+    assert "锁" in capsys.readouterr().err and read_plan(path) == original_plan
+    assert all(req.method == "GET" for req in hub.requests)
+
+    # A second interruption after recovery leaves a new owner for the same plan.
+    with pytest.raises(SystemExit, match="1"):
+        cli("sync", path, "--resume", "--transfer-budget", "0")
+    capsys.readouterr()
+    current = json.loads(cli("sync", "status", path, exit_code=2))["lock"]
+    assert current["run_id"] != original["run_id"]
+    with pytest.raises(SystemExit, match="1"):
+        cli("sync", path, "--abort", "--run-id", original["run_id"])
+    assert "RUN_ID" in capsys.readouterr().err
+    assert len(hub.commits) == 2
+
+    hub.requests.clear()
+    result = json.loads(cli("sync", path, "--abort"))
+    assert result["aborted"] and result["released"] == current["run_id"]
+    assert not hub.files()
+    assert all(req.url.host == "ms.test" for req in hub.requests)
+    assert [(a["action"], a["path"]) for a in hub.commits[-1]["actions"]] == [
+        ("delete", LOCK)
+    ]
+    for options in ([], ["--resume"], ["--abort"]):
+        with pytest.raises(SystemExit, match="1"):
+            cli("sync", path, *options)
+        capsys.readouterr()
+    assert len(hub.commits) == 3
+    cli("sync", "plan", SOURCE, TARGET, "--allow-pattern", "LICENSE", "-o", path)
+    assert json.loads(cli("sync", path))["verified"]
+    assert LOCK not in hub.files()
+
+
+def test_cli_rejects_mixed_modes_and_wrong_plan_types_before_io(
+    peer, tmp_path, cli, capsys
+):
+    hub, _ = peer
+    path = str(tmp_path / "sync.json")
+    cli("sync", "plan", SOURCE, TARGET, "-o", path)
+    legacy = tmp_path / "old.json"
+    legacy.write_text('{"version":1,"files":[]}', encoding="utf8")
+    folder = tmp_path / "downloads"
+    hub.requests.clear()
+    for args in (
+        ("apply", path),
+        ("plan", "sync", SOURCE, TARGET, "-o", path),
+        ("test", str(legacy)),
+        ("status", path),
+        ("verify", path),
+        ("sync", "verify", path),
+        ("sync", "status", path, "--abort"),
+        ("sync", "status", path, "--resume"),
+        ("sync", "status", path, "--hash-budget", "-1"),
+        ("sync", path, "--rehash"),
+        ("download", "test", str(legacy), "--local-dir", str(folder)),
+        ("sync", path, "--single-writer"),
+        ("sync", path, "--resume", "--abort"),
+        ("sync", path, "--ab"),
+        ("sync", path, "--run-id", "a" * 32),
+        ("sync", path, "--abort", "--transfer-budget", "0"),
+        ("sync", "plan", SOURCE, TARGET, "-o", path, "--resume"),
+        ("download", str(legacy), "--local-dir", str(folder), "--resume"),
+        ("download", str(legacy)),
+    ):
+        with pytest.raises(SystemExit, match="2"):
+            cli(*args)
+        capsys.readouterr()
+    with pytest.raises(SystemExit, match="1"):
+        cli("download", path, "--local-dir", str(folder))
+    with pytest.raises(SystemExit, match="1"):
+        cli("sync", str(legacy))
+    assert not folder.exists() and not hub.requests
+
+
+def test_cli_keyboard_interrupt_reports_unconfirmed_bytes(peer, tmp_path, cli, capsys):
     hub, client = peer
     hf, ms = hub.connect(client)
     plan = plan_from_sites(hf, ms)
@@ -85,12 +235,8 @@ def test_cli_keyboard_interrupt_reports_unconfirmed_bytes(
             raise KeyboardInterrupt
 
     hub.fail = stop
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kw: client_factory(transport=httpx.MockTransport(hub))
-    )
-    monkeypatch.setattr(sys, "argv", ["ms-io", "apply", str(path), "--single-writer"])
     with pytest.raises(SystemExit) as stopped:
-        main()
+        cli("sync", str(path))
     assert stopped.value.code == 130
     output = capsys.readouterr()
     partial = json.loads(
@@ -100,3 +246,6 @@ def test_cli_keyboard_interrupt_reports_unconfirmed_bytes(
     assert partial["uploaded_bytes"] == partial["reused_bytes"] == 0
     assert partial["transfer_reserved_bytes"] == 3
     assert set(hub.files()) == {LOCK}
+    hub.fail = None
+    result = json.loads(cli("sync", str(path), "--resume", "--workers", "2"))
+    assert result["verified"] and result["baseline_recorded"] and not result["lock"]

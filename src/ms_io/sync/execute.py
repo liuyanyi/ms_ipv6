@@ -49,17 +49,39 @@ class Executor:
     ):
         self.plan = validate_plan(plan)
         check_sites(hf, ms, self.plan)
+        self.hf = hf
         self.ms = ms
         self.target = self.plan["target"]
         self.branch = self.target["branch"]
         self.current: Snapshot
-        self.budget = HashBudget(hash_budget)
+        self.batches = self.plan["summary"]["batches"]
+        self.workers = workers
+        self.hash_budget = hash_budget
+        self.transfer_budget = transfer_budget
+
+    def _begin_attempt(self) -> None:
+        """Only the remote checkpoint survives a previous run, including cancellation."""
+        self.budget = HashBudget(self.hash_budget)
         self.transfer = Transfer(
-            hf, ms, self.plan, workers, self._guard, transfer_budget=transfer_budget
+            self.hf,
+            self.ms,
+            self.plan,
+            self.workers,
+            self._guard,
+            transfer_budget=self.transfer_budget,
         )
         self.run_id = secrets.token_hex(16)
-        self.batches = self.plan["summary"]["batches"]
         self.completed = 0
+        if not self.ms.headers:
+            raise ValueError("同步写入需要 MODELSCOPE_API_TOKEN")
+
+    def _observe_target(self) -> Snapshot:
+        snap = observe(
+            self.ms, self.branch, allow_missing=self.target["commit"] is None
+        )
+        if snap.head.visibility != self.target["visibility"]:
+            raise ValueError("目标可见性与计划不同")
+        return snap
 
     def _guard(self, expected_owner: str | None = None) -> None:
         # A full commit ID also pins the exact previously read lock bytes.
@@ -75,6 +97,8 @@ class Executor:
                 )
             raise ValueError("目标分支头或可见性变化，已停止写入 " + ", ".join(changes))
         lock = self.current.control.lock
+        if expected_owner is not None and not lock:
+            raise ValueError("目标分支已无锁")
         if lock and lock["run_id"] != (expected_owner or self.run_id):
             raise ValueError("已失去锁")
 
@@ -150,12 +174,12 @@ class Executor:
         label: str,
         marker: dict | None,
         *,
-        take_over: str | None = None,
+        expected_owner: str | None = None,
     ) -> None:
         """Write once, then find the exact resulting marker even after a lost reply."""
         message = f"ms-io {label} " + self.plan["plan_id"]
         check_budget(actions, message)
-        self._guard(take_over)
+        self._guard(expected_owner)
         before = self.current.commit
         start = time.monotonic()
         metrics = self.transfer.metrics
@@ -218,7 +242,7 @@ class Executor:
                     continue
                 if snap.control.fingerprint() != self.target["prior_state"]:
                     raise ValueError("发布期间成功基线已变化")
-            elif label == "release":
+            elif label == "abort":
                 if snap.tree != {
                     p: f for p, f in self.current.tree.items() if p != LOCK
                 }:
@@ -228,7 +252,9 @@ class Executor:
             self.current = snap
             metrics.commit_wait_seconds += time.monotonic() - sent
             return
-        raise ValueError("提交结果未确认，禁止盲重试。请使用 status 核对目标和锁")
+        raise ValueError(
+            "提交结果未确认，禁止盲重试。请使用 ms-io sync status 核对目标和锁"
+        )
 
     def _success(self, snap: Snapshot, content_commit: str) -> bool:
         state, manifest = records(self.plan, content_commit)
@@ -240,7 +266,7 @@ class Executor:
         )
 
     def _checkpoint(
-        self, number: int, actions: list[dict], *, take_over: str | None = None
+        self, number: int, actions: list[dict], *, expected_owner: str | None = None
     ) -> None:
         old = self.current.control.lock
         marker = lock_data(
@@ -255,22 +281,43 @@ class Executor:
             actions,
             f"batch {number}" if len(actions) > 1 else "lock",
             marker,
-            take_over=take_over,
+            expected_owner=expected_owner,
         )
         self.completed = number
 
-    def _acquire(self, take_over: str | None) -> bool:
+    def _require_lock(self, expected_run_id: str | None) -> dict:
+        """Bind the operation to a validated lock at the observed branch head."""
+        lock = self.current.control.lock
+        if not lock:
+            raise ValueError(
+                "目标分支没有锁，不能恢复或终止。请用 ms-io sync status 核对文件与基线"
+            )
+        if not self.current.matches_lock(self.plan):
+            raise ValueError("其他计划持锁，或锁与当前分支头或成功基线不符")
+        if expected_run_id is not None and lock["run_id"] != expected_run_id:
+            raise ValueError(
+                "锁持有者与指定的 RUN_ID 不符，请重新查询 ms-io sync status"
+            )
+        return lock
+
+    def _acquire(self, *, resume: bool, expected_run_id: str | None) -> bool:
         target = self.target
-        self.current = observe(
-            self.ms, self.branch, allow_missing=target["commit"] is None
-        )
-        if self.current.head.visibility != target["visibility"]:
-            raise ValueError("目标可见性与计划不同")
-        if self.current.head.commit is None:
+        self.current = self._observe_target()
+        snap = self.current
+        owner = None
+        if resume or snap.control.lock:
+            lock = self._require_lock(expected_run_id)
+            if not resume:
+                raise ValueError(
+                    "目标分支已锁定。请先用 ms-io sync status 核对，确认旧进程已停止后"
+                    "用 --resume 恢复或用 --abort 终止"
+                )
+            owner = lock["run_id"]
+            self.completed = lock["completed"]
+        elif snap.head.commit is None:
             if (
-                take_over
-                or not self.plan["policy"]["create_private"]
-                or self.ms.head(self.branch, allow_missing=True) != self.current.head
+                not self.plan["policy"]["create_private"]
+                or self.ms.head(self.branch, allow_missing=True) != snap.head
             ):
                 raise ValueError("不允许创建目标仓库")
             self.ms.create_private(self.plan["policy"]["license"])
@@ -278,54 +325,27 @@ class Executor:
             if self.current.head.visibility != "private" or self.current.tree:
                 raise ValueError("新建仓库含初始化内容或权限不符，请重新规划")
         else:
-            snap = self.current
             state = snap.control.state
             if state and self._success(snap, state["content_commit"]):
                 self.completed = self.batches
                 return False
-            lock = snap.control.lock
-            if lock:
-                self._validate_lock()
-                if take_over != lock["run_id"]:
-                    raise ValueError(
-                        "目标已锁定，请先确认旧进程停止，再用 --take-over "
-                        + lock["run_id"]
-                    )
-                self.completed = lock["completed"]
-            elif take_over or snap.commit != target["commit"]:
+            if snap.commit != target["commit"]:
                 self._check_tree(0)
-                raise ValueError("目标起始提交与计划不同，或接管锁不存在")
+                raise ValueError("目标起始提交与计划不同，请重新规划")
         self._check_tree(self.completed)
-        self._checkpoint(self.completed, [], take_over=take_over)
+        self._checkpoint(self.completed, [], expected_owner=owner)
         return True
 
-    def _validate_lock(self) -> None:
-        snap = self.current
-        lock = snap.control.lock
-        if (
-            not lock
-            or lock["plan_id"] != self.plan["plan_id"]
-            or lock["source_commit"] != self.plan["source"]["commit"]
-            or lock["target_start"] != self.target["commit"]
-            or lock["completed"] > self.batches
-            or snap.head.visibility != self.target["visibility"]
-            or snap.control.fingerprint() != self.target["prior_state"]
-            or snap.tree[LOCK].last_change != snap.commit
-        ):
-            raise ValueError("其他计划持锁，或锁与当前分支头不符")
-
-    def release(self, run_id: str, *, single_writer: bool) -> dict:
-        """Explicitly abandon a failed run. Preserve model bytes and the prior baseline."""
-        if not single_writer or not self.ms.headers:
-            raise ValueError("释放锁需令牌和显式 --single-writer")
-        self.current = observe(self.ms, self.branch)
-        self._validate_lock()
-        if (self.current.control.lock or {}).get("run_id") != run_id:
-            raise ValueError("锁持有者与指定的 RUN_ID 不符")
-        self._commit([inline(LOCK, b"", "delete")], "release", None, take_over=run_id)
+    def abort(self, *, expected_run_id: str | None = None) -> dict:
+        """End the interrupted sync without rolling back files or advancing state."""
+        self._begin_attempt()
+        self.current = self._observe_target()
+        owner = self._require_lock(expected_run_id)["run_id"]
+        self._commit([inline(LOCK, b"", "delete")], "abort", None, expected_owner=owner)
         self._guard()
         return {
-            "released": run_id,
+            "aborted": True,
+            "released": owner,
             "plan_id": self.plan["plan_id"],
             "commit": self.current.commit,
         }
@@ -343,16 +363,17 @@ class Executor:
         self._guard()
         return report
 
-    def run(self, *, single_writer: bool, take_over: str | None = None) -> dict:
-        """Reconcile a reviewed plan. Refuse to write without explicit exclusion."""
+    def run(self, *, resume: bool = False, expected_run_id: str | None = None) -> dict:
+        """Start an unlocked plan or explicitly resume a matching checkpoint."""
         wall = time.monotonic()
         cpu = time.process_time()
-        if not single_writer or not self.ms.headers:
-            raise ValueError("同步写入需 MODELSCOPE_API_TOKEN 和显式 --single-writer")
+        self._begin_attempt()
+        if expected_run_id is not None and not resume:
+            raise ValueError("指定 RUN_ID 时必须明确恢复或终止")
         summary = self.plan["summary"]
         if summary["blocked"] or summary["conflicts"]:
             raise ValueError("存在未解决的冲突或缺失证据，无法执行")
-        active = self._acquire(take_over)
+        active = self._acquire(resume=resume, expected_run_id=expected_run_id)
         if active:
             for number in range(self.completed + 1, self.batches + 1):
                 self._checkpoint(number, self.transfer.batch(number))

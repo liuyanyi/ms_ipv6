@@ -356,7 +356,7 @@ class TestCli:
         parser = create_parser()
         args = parser.parse_args(
             [
-                "apply",
+                "download",
                 "plan.json",
                 "--local-dir",
                 "downloads",
@@ -372,14 +372,15 @@ class TestCli:
         assert not hasattr(args, "only_no_raw")
 
         default_args = parser.parse_args(
-            ["apply", "plan.json", "--local-dir", "downloads"]
+            ["download", "plan.json", "--local-dir", "downloads"]
         )
         assert default_args.raw_dns == "auto"
 
-    def test_test_parser_accepts_raw_dns(self):
+    def test_download_test_parser_accepts_raw_dns(self):
         parser = create_parser()
         args = parser.parse_args(
             [
+                "download",
                 "test",
                 "plan.json",
                 "--raw-dns",
@@ -389,7 +390,7 @@ class TestCli:
             ]
         )
 
-        assert args.command == "test"
+        assert (args.command, args.operation) == ("download", "test")
         assert args.plan_file == "plan.json"
         assert args.raw_dns == ["cloudflare", "2001:db8::1"]
 

@@ -12,8 +12,8 @@ from ms_io.download.downloader import ModelScopeDownloader
 def test_plan_parser_explicit_type():
     args = create_parser().parse_args(
         [
-            "plan",
             "download",
+            "plan",
             "model",
             "owner/repo",
             "--allow-pattern",
@@ -41,8 +41,8 @@ def test_plan_main_forwards_auto_type(monkeypatch):
         "argv",
         [
             "ms-io",
-            "plan",
             "download",
+            "plan",
             "--output",
             "plan.json",
             "owner/repo",
@@ -63,7 +63,7 @@ def test_plan_main_reports_detection_error(error_type, monkeypatch, capsys):
         raise error_type("probe failed")
 
     monkeypatch.setattr(ModelScopeDownloader, "generate_plan", generate_plan)
-    monkeypatch.setattr(sys, "argv", ["ms-io", "plan", "download", "owner/repo"])
+    monkeypatch.setattr(sys, "argv", ["ms-io", "download", "plan", "owner/repo"])
     with pytest.raises(SystemExit) as caught:
         main()
     assert caught.value.code == 1
@@ -78,7 +78,7 @@ def test_download_uri_and_short_output(monkeypatch):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["ms-io", "plan", "download", "ms://owner/repo", "-o", "files.json"],
+        ["ms-io", "download", "plan", "ms://owner/repo", "-o", "files.json"],
     )
     main()
     assert captured["repo_id"] == "owner/repo"
@@ -101,7 +101,7 @@ def test_invalid_download_source(uri, monkeypatch):
         "generate_plan",
         lambda *a, **kw: pytest.fail("unexpected network access"),
     )
-    monkeypatch.setattr(sys, "argv", ["ms-io", "plan", "download", uri])
+    monkeypatch.setattr(sys, "argv", ["ms-io", "download", "plan", uri])
     with pytest.raises(SystemExit, match="1"):
         main()
 
@@ -116,9 +116,13 @@ def test_download_cli_legacy_plan(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "file.bin" in output and "3 known bytes" in output
     assert "example.org" not in output
+    monkeypatch.setattr(sys, "argv", ["ms-io", "download", "test", str(plan)])
+    main()
+    assert "raw_files=0" in capsys.readouterr().out
+    assert not (tmp_path / "file.bin").exists()
     (tmp_path / "file.bin").write_bytes(b"abc")
     monkeypatch.setattr(
-        sys, "argv", ["ms-io", "apply", str(plan), "--local-dir", str(tmp_path)]
+        sys, "argv", ["ms-io", "download", str(plan), "--local-dir", str(tmp_path)]
     )
     main()
     assert "skipped=1" in capsys.readouterr().out
@@ -131,7 +135,7 @@ def test_failed_download_exit_status(monkeypatch):
         lambda *a, **kw: {"total": 1, "success": 0, "failed": 1, "skipped": 0},
     )
     monkeypatch.setattr(
-        sys, "argv", ["ms-io", "apply", "plan.json", "--local-dir", "."]
+        sys, "argv", ["ms-io", "download", "plan.json", "--local-dir", "."]
     )
     with pytest.raises(SystemExit, match="1"):
         main()

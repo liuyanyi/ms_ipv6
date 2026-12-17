@@ -62,8 +62,10 @@ class HuggingFace(Site):
                     raise ValueError("HF 文件类型未知")
                 size = entry.get("size", -1)
                 lfs = entry.get("lfs")
+                xet_id = entry.get("xetHash")
                 sha = None
                 if lfs is not None:
+                    storage = "lfs"
                     if (
                         not isinstance(lfs, dict)
                         or type(lfs.get("size")) is not int
@@ -73,13 +75,18 @@ class HuggingFace(Site):
                     sha = lfs.get("oid") or lfs.get("sha256") or None
                     if lfs.get("sha256") and lfs["sha256"] != sha:
                         raise ValueError("HF LFS 摘要冲突")
+                elif xet_id is not None or not entry.get("oid"):
+                    # Incomplete metadata must not authorize a raw download for hashing.
+                    storage = "unknown"
+                else:
+                    storage = "git"
                 result[name] = File(
                     size,
                     sha,
-                    "lfs" if lfs is not None else "git",
+                    storage,
                     "hf-lfs" if sha else "unknown",
                     git_oid=entry.get("oid"),
-                    xet_id=entry.get("xetHash"),
+                    xet_id=xet_id,
                 )
             link = headers.get("link", "")
             links = re.findall(r'<([^>]+)>\s*;\s*rel="?next"?(?:,|$)', link, flags=re.I)
