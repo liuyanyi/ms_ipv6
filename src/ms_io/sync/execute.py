@@ -71,6 +71,7 @@ class Executor:
         )
         self.run_id = secrets.token_hex(16)
         self.completed = 0
+        self._validated_outside: str | None = None
         if not self.ms.headers:
             raise ValueError("同步写入需要 MODELSCOPE_API_TOKEN")
 
@@ -140,7 +141,8 @@ class Executor:
         """Revalidate permitted additions cumulatively, including after takeover."""
         scope = self.plan["scope"]
         expected = self.target["outside"]
-        if outside_hash(tree, scope) == expected:
+        actual = outside_hash(tree, scope)
+        if actual == expected or actual == self._validated_outside:
             return
         start = self.target["commit"]
         original = user_files(self.ms.tree(start)) if start else {}
@@ -168,6 +170,7 @@ class Executor:
                 current.get(ATTRIBUTES),
                 paths,
             )
+            self._validated_outside = actual
             return
         raise ValueError("范围外目标文件发生变化 " + ", ".join(sorted(changed)))
 
@@ -296,6 +299,13 @@ class Executor:
                 snap.control != intended or snap.tree[STATE].last_change != snap.commit
             ):
                 continue
+            if unexpected == [ATTRIBUTES]:
+                # If the previous outside tree was the reviewed start, the
+                # byte check above also proves the full cumulative append.
+                # Later additions still require comparison with the start.
+                scope = self.plan["scope"]
+                if outside_hash(self.current.tree, scope) == self.target["outside"]:
+                    self._validated_outside = outside_hash(snap.tree, scope)
             self.current = snap
             return
         raise ValueError(

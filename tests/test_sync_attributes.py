@@ -48,6 +48,26 @@ def test_attributes_requires_review_and_out_of_scope(peer, monkeypatch):
     assert STATE not in hub.files() and LOCK in hub.files()
 
 
+def test_single_append_checked_once_per_attempt_including_replay(peer, monkeypatch):
+    hf, ms, hub = attributes_peer(peer, monkeypatch)
+    plan = plan_from_sites(hf, ms, ignore=[ATTRIBUTES], allow_lfs_attributes=True)
+    runner = Executor(hf, ms, plan)
+    for count in (3, 0):
+        hub.requests.clear()
+        result = runner.run()
+        assert result["verified"] and result["commit_count"] == count
+        reads = [
+            req.url.params["Revision"]
+            for req in hub.requests
+            if req.url.params.get("FilePath") == ATTRIBUTES
+        ]
+        assert len(reads) == 2 and len(set(reads)) == 2
+        if count:
+            assert reads[1] == result["content_commit"]
+        else:
+            assert reads == [plan["target"]["commit"], result["commit"]]
+
+
 def test_exact_append_takeover_and_success_replay(peer, monkeypatch):
     hf, ms, hub = attributes_peer(peer, monkeypatch)
     plan = plan_from_sites(hf, ms, ignore=[ATTRIBUTES], allow_lfs_attributes=True)
@@ -63,8 +83,10 @@ def test_exact_append_takeover_and_success_replay(peer, monkeypatch):
     assert hub.files()[ATTRIBUTES] == ORIGINAL + RULE
     lock = json.loads(hub.files()[LOCK])
     assert lock["completed"] == 1
+    hub.requests.clear()
     report = Executor(hf, ms, plan).run(resume=True, expected_run_id=lock["run_id"])
     assert report["verified"] and report["read_bytes"] == 0
+    assert sum(r.url.params.get("FilePath") == ATTRIBUTES for r in hub.requests) == 2
     replay = Executor(hf, ms, plan).run()
     assert replay["verified"] and replay["commit_bytes"] == 0
 
