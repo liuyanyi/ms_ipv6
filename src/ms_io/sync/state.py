@@ -1,7 +1,7 @@
 """Tool-owned remote state, separated from user files and checked before use."""
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..plans import canonical, digest, parse_json, selected
 from .actions import MAX_BODY, inline
@@ -11,8 +11,10 @@ from .model import (
     MANIFEST,
     STATE,
     TOOLS,
+    File,
     Tree,
     endpoint,
+    file_path,
     hex_id,
     now,
     repo_id,
@@ -57,6 +59,27 @@ def identity_check(value: dict) -> None:
     hex_id(value["sha256"])
 
 
+def git_digest_paths(plan: dict, completed: int | None = None) -> set[str]:
+    """Exactly the paths whose SHA-256 becomes known upon batch publication."""
+    return {
+        row["path"]
+        for row in plan["files"]
+        if row["source"]
+        and row["source"]["storage"] == "git"
+        and not row["source"]["sha256"]
+        and (completed is None or (row["batch"] and row["batch"] <= completed))
+    }
+
+
+def source_file(row: dict, git_sha256: dict[str, str]) -> File:
+    """Resolve expected content from the plan and source evidence, never the target tree."""
+    src = File(**row["source"])
+    sha = git_sha256.get(row["path"])
+    if src.storage == "git" and not src.sha256 and sha:
+        return replace(src, sha256=sha, evidence="computed")
+    return src
+
+
 def _read(ms: ModelScope, tree: Tree, commit: str, path: str) -> dict:
     file = tree[path]
     if file.storage != "git":
@@ -98,6 +121,26 @@ class Control:
         """Bind the prior successful baseline to the new plan."""
         return digest(self.state) if self.state else None
 
+    def recorded_digests(self, plan: dict) -> dict[str, str] | None:
+        """Recover Git digests only from a complete success record for this plan."""
+        if (
+            not self.state
+            or not self.manifest
+            or self.state["plan_id"] != plan["plan_id"]
+        ):
+            return None
+        files = self.manifest["files"]
+        paths = git_digest_paths(plan)
+        if not paths.issubset(files):
+            raise ValueError("成功清单缺少普通文件摘要")
+        hashes = {p: files[p]["sha256"] for p in paths}
+        if records(plan, self.state["content_commit"], hashes) != (
+            self.state,
+            self.manifest,
+        ):
+            raise ValueError("成功记录与同步计划不符")
+        return hashes
+
 
 def read_control(ms: ModelScope, tree: Tree, commit: str, branch: str) -> Control:
     """Read the control directory at exactly the same commit as the data."""
@@ -106,7 +149,7 @@ def read_control(ms: ModelScope, tree: Tree, commit: str, branch: str) -> Contro
     if LOCK in tree:
         lock = _read(ms, tree, commit, LOCK)
         if (
-            lock.keys()
+            lock.keys() - {"git_sha256"}
             != {
                 "format",
                 "plan_id",
@@ -127,6 +170,12 @@ def read_control(ms: ModelScope, tree: Tree, commit: str, branch: str) -> Contro
         hex_id(lock["parent"], 40)
         if lock["target_start"] is not None:
             hex_id(lock["target_start"], 40)
+        hashes = lock.get("git_sha256", {})
+        if not isinstance(hashes, dict):
+            raise ValueError("锁中的普通文件摘要无效")
+        for path, sha in hashes.items():
+            file_path(path)
+            hex_id(sha)
         out.lock = lock
     if STATE not in tree and MANIFEST not in tree:
         return out
@@ -171,9 +220,18 @@ def read_control(ms: ModelScope, tree: Tree, commit: str, branch: str) -> Contro
 
 
 def lock_data(
-    plan: dict, run_id: str, parent: str, completed: int, created_at: str | None = None
+    plan: dict,
+    run_id: str,
+    parent: str,
+    completed: int,
+    created_at: str | None = None,
+    *,
+    git_sha256: dict[str, str] | None = None,
 ) -> dict:
     """A lock changes in the same commit as every published batch."""
+    hashes = git_sha256 or {}
+    if hashes.keys() != git_digest_paths(plan, completed):
+        raise ValueError("锁中的普通文件摘要与已提交批次不符")
     return {
         "format": FORMAT,
         "plan_id": plan["plan_id"],
@@ -182,18 +240,21 @@ def lock_data(
         "target_start": plan["target"]["commit"],
         "created_at": created_at or now(),
         "completed": completed,
+        **({"git_sha256": hashes.copy()} if hashes else {}),
         "parent": parent,
     }
 
 
-def records(plan: dict, content_commit: str) -> tuple[dict, dict]:
+def records(
+    plan: dict, content_commit: str, git_sha256: dict[str, str]
+) -> tuple[dict, dict]:
     """Build the exact success records, to be published only after strict verification."""
     manifest = {
         "format": FORMAT,
         "files": {
             f["path"]: {
                 "size": f["source"]["size"],
-                "sha256": f["source"].get("sha256"),
+                "sha256": hex_id(f["source"]["sha256"] or git_sha256.get(f["path"])),
             }
             for f in plan["files"]
             if f["source"]
@@ -212,9 +273,11 @@ def records(plan: dict, content_commit: str) -> tuple[dict, dict]:
     return state, manifest
 
 
-def final_actions(plan: dict, content_commit: str) -> list[dict]:
+def final_actions(
+    plan: dict, content_commit: str, git_sha256: dict[str, str]
+) -> list[dict]:
     """Replace both baseline files and release the lock atomically."""
-    state, manifest = records(plan, content_commit)
+    state, manifest = records(plan, content_commit, git_sha256)
     action = "update" if plan["target"]["prior_state"] else "create"
     return [
         inline(STATE, canonical(state), action),

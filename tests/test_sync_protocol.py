@@ -106,27 +106,25 @@ def test_hf_never_downloads_lfs_or_ambiguous_files_to_fill_digests(
             )
 
     hub.fail = tree
-    plan = plan_from_sites(hf, ms, hash_budget=10**12)
+    plan = plan_from_sites(hf, ms)
     assert plan["files"][0]["source"]["storage"] == storage
     assert plan["summary"]["blocked"] == 1
     assert not any("/resolve/" in r.url.path for r in hub.requests)
 
 
-@pytest.mark.parametrize("is_lfs", [True, None])
-def test_ms_only_hashes_confirmed_git_files_even_with_rehash(peer, is_lfs):
+@pytest.mark.parametrize("is_lfs", [False, True, None])
+def test_ms_checks_all_storage_kinds_without_payload_reads(peer, is_lfs):
     hub, client = peer
     hf, ms = hub.connect(client)
-    hub.history[hub.head]["LICENSE"] = (b"line\r\n", hub.head, is_lfs)
-    hub.no_digest = {"LICENSE"}
-    plan = plan_from_sites(hf, ms, allow=["LICENSE"])
+    hub.history[hub.head]["a.bin"] = (b"abc", hub.head, is_lfs)
+    hub.no_digest = {"a.bin"}
+    plan = plan_from_sites(hf, ms, allow=["a.bin"])
     assert plan["summary"]["blocked"] == 1
-    for rehash in (False, True):
-        result = inspect_target(ms, plan, hash_budget=10**12, rehash=rehash)
-        assert result["unverifiable"] == ["LICENSE"] and not result["verified"]
-        assert result["hash_bytes"] == 0
+    result = inspect_target(ms, plan)
+    assert result["unverifiable"] == ["a.bin"] and not result["verified"]
     hub.no_digest.clear()
-    result = inspect_target(ms, plan, rehash=True)
-    assert result["verified"] and result["evidence"] == {"LICENSE": "ms"}
+    result = inspect_target(ms, plan)
+    assert result["verified"] and result["evidence"] == {"a.bin": "ms"}
     assert not any(r.url.path.endswith("/repo") for r in hub.requests)
 
 

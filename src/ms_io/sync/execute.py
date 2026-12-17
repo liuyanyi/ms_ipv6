@@ -12,14 +12,12 @@ from .model import LOCK, STATE, File
 from .ms import ModelScope
 from .plan import outside_hash, validate_plan
 from .snapshot import (
-    DEFAULT_HASH_BUDGET,
-    HashBudget,
     Snapshot,
     compare,
     observe,
     snapshot_at,
 )
-from .state import final_actions, lock_data, records, user_files
+from .state import final_actions, lock_data, records, source_file, user_files
 from .transfer import Transfer
 
 
@@ -44,7 +42,6 @@ class Executor:
         plan: dict,
         *,
         workers: int = 1,
-        hash_budget: int = DEFAULT_HASH_BUDGET,
         transfer_budget: int | None = None,
     ):
         self.plan = validate_plan(plan)
@@ -56,12 +53,10 @@ class Executor:
         self.current: Snapshot
         self.batches = self.plan["summary"]["batches"]
         self.workers = workers
-        self.hash_budget = hash_budget
         self.transfer_budget = transfer_budget
 
     def _begin_attempt(self) -> None:
         """Only the remote checkpoint survives a previous run, including cancellation."""
-        self.budget = HashBudget(self.hash_budget)
         self.transfer = Transfer(
             self.hf,
             self.ms,
@@ -111,20 +106,24 @@ class Executor:
             self.plan["source"]["uri"], self.plan["source"]["site"]
         )
         scope = self.plan["scope"]
-        tree = self.budget.fill(self.ms, snap.commit, user_files(snap.tree), scope)
+        tree = user_files(snap.tree)
         changes = {p for p in tree if selected(p, scope)}
         for row in self.plan["files"]:
             path = row["path"]
             if row["baseline"] != baseline.get(path):
                 raise ValueError(f"历史基线不一致 {path}")
             published = row["batch"] and row["batch"] <= completed
-            expected = row["source"] if published else row["target"]
-            actual = tree.get(path)
-            if expected is None:
+            if not published and row["target"] is None:
                 continue
+            expected = (
+                source_file(row, self.transfer.git_sha256)
+                if published
+                else File(**row["target"])
+            )
+            actual = tree.get(path)
             if actual and (
-                File(**expected).matches(actual)
-                or (row["publish"] == "EXTRA" and expected == actual.json())
+                expected.matches(actual)
+                or (row["publish"] == "EXTRA" and expected == actual)
             ):
                 changes.discard(path)
             else:
@@ -257,7 +256,12 @@ class Executor:
         )
 
     def _success(self, snap: Snapshot, content_commit: str) -> bool:
-        state, manifest = records(self.plan, content_commit)
+        if (
+            not snap.control.state
+            or snap.control.state["plan_id"] != self.plan["plan_id"]
+        ):
+            return False
+        state, manifest = records(self.plan, content_commit, self.transfer.git_sha256)
         return (
             snap.control.lock is None
             and snap.control.state == state
@@ -275,6 +279,7 @@ class Executor:
             self.current.commit,
             number,
             old["created_at"] if old and old["run_id"] == self.run_id else None,
+            git_sha256=self.transfer.git_sha256,
         )
         actions.append(inline(LOCK, canonical(marker), "update" if old else "create"))
         self._commit(
@@ -314,6 +319,7 @@ class Executor:
                 )
             owner = lock["run_id"]
             self.completed = lock["completed"]
+            self.transfer.git_sha256.update(lock.get("git_sha256", {}))
         elif snap.head.commit is None:
             if (
                 not self.plan["policy"]["create_private"]
@@ -325,8 +331,9 @@ class Executor:
             if self.current.head.visibility != "private" or self.current.tree:
                 raise ValueError("新建仓库含初始化内容或权限不符，请重新规划")
         else:
-            state = snap.control.state
-            if state and self._success(snap, state["content_commit"]):
+            previous = snap.control.recorded_digests(self.plan)
+            if previous is not None and snap.tree[STATE].last_change == snap.commit:
+                self.transfer.git_sha256.update(previous)
                 self.completed = self.batches
                 return False
             if snap.commit != target["commit"]:
@@ -353,12 +360,10 @@ class Executor:
     def _verify(self) -> dict:
         """Re-list, including all SKIP and REUSE files. Read only fixed content."""
         tree = self.ms.tree(self.current.commit)
-        tree = self.budget.fill(self.ms, self.current.commit, tree, self.plan["scope"])
-        report = compare(self.plan, tree)
+        report = compare(self.plan, tree, self.transfer.git_sha256)
         for mismatch in report["mismatch"]:
             if self.transfer.lf_digests.get(mismatch["path"]) == mismatch["actual"]:
                 mismatch["matches_after_crlf_to_lf"] = True
-        report["hash_bytes"] = self.budget.used
         self._check_outside(tree, self.completed)
         self._guard()
         return report
@@ -386,7 +391,11 @@ class Executor:
             else (self.current.control.state or {})["content_commit"]
         )
         if active and report["verified"]:
-            self._commit(final_actions(self.plan, content_commit), "verified", None)
+            self._commit(
+                final_actions(self.plan, content_commit, self.transfer.git_sha256),
+                "verified",
+                None,
+            )
             self._guard()
         elapsed = time.monotonic() - wall
         metrics = self.transfer.metrics

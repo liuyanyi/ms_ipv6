@@ -1,15 +1,18 @@
-"""Bounded pull-based transfers, without a file cache or write retries for commits."""
+"""Stream HF LFS objects and prepare regular Git files during execution."""
+
+from __future__ import annotations
 
 import hashlib
 import time
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from tempfile import SpooledTemporaryFile
 from threading import Event, Lock
 
-from .actions import inline, pointer
+from .actions import MAX_BODY, inline, pointer
 from .hf import HuggingFace
-from .http import RemoteError, checked
+from .http import CHUNK, RemoteError, checked
 from .model import File, hex_id
 from .ms import ModelScope
 
@@ -69,6 +72,8 @@ class Transfer:
         self.mutex = Lock()
         self.ready: set[str] = set()
         self.realized: dict[str, str] = {}
+        # Only Git files actually prepared for this plan have late-bound digests.
+        self.git_sha256: dict[str, str] = {}
         self.lf_digests: dict[str, dict] = {}
         self._active_puts = 0
         self._first_put: float | None = None
@@ -99,33 +104,103 @@ class Transfer:
                 self._last_put = time.monotonic()
                 self._active_puts -= 1
 
-    def _body(
-        self, path: str, f: File, retry: bool, put: bool
-    ) -> Generator[bytes, None, None]:
-        for block in checked(self.hf.read(self.commit, path, f.size), f):
-            if self.cancel.is_set():
-                raise ValueError("传输已取消")
-            n = len(block)
-            with self.mutex:
-                m = self.metrics
-                if retry:
+    def _count(self, n: int, *, read: bool, put: bool, retry: bool) -> None:
+        if self.cancel.is_set():
+            raise ValueError("传输已取消")
+        with self.mutex:
+            m = self.metrics
+            if retry:
+                if read:
                     m.retry_read_bytes += n
-                    if put:
-                        m.retry_put_bytes += n
-                else:
+                if put:
+                    m.retry_put_bytes += n
+            else:
+                if read:
                     m.read_bytes += n
-                    if put:
-                        m.put_bytes += n
-                    limits = self.plan["summary"]
-                    if (
-                        m.read_bytes > limits["read_upper_bytes"]
-                        or m.put_bytes > limits["upload_upper_bytes"]
-                    ):
-                        raise ValueError("传输超出计划上界")
+                if put:
+                    m.put_bytes += n
+                limits = self.plan["summary"]
+                if (
+                    m.read_bytes > limits["read_upper_bytes"]
+                    or m.put_bytes > limits["upload_upper_bytes"]
+                ):
+                    raise ValueError("传输超出计划上界")
+
+    def _body(
+        self,
+        path: str,
+        f: File,
+        retry: bool,
+        put: bool,
+        staged: SpooledTemporaryFile[bytes] | None = None,
+    ) -> Generator[bytes, None, None]:
+        if staged is None:
+            chunks = self.hf.read(self.commit, path, f.size)
+        else:
+            staged.seek(0)
+            chunks = iter(lambda: staged.read(CHUNK), b"")
+        for block in checked(chunks, f):
+            self._count(len(block), read=staged is None, put=put, retry=retry)
             yield block
 
-    def _prepare(self, row: dict) -> bytes | None:
-        f = File(**row["source"])
+    def _inline(self, path: str, data: bytes) -> bytes:
+        if b"\r\n" in data:
+            # Diagnose normalization without accepting it as a successful copy.
+            normalized = data.replace(b"\r\n", b"\n")
+            self.lf_digests[path] = {
+                "size": len(normalized),
+                "sha256": hashlib.sha256(normalized).hexdigest(),
+            }
+        self.metrics.inline_bytes += len(data)
+        self.realized[path] = "INLINE"
+        return data
+
+    def _read_git(
+        self, path: str, src: File, staged: SpooledTemporaryFile[bytes]
+    ) -> File:
+        """Verify the pinned Git blob and compute its content SHA-256 in one HF read."""
+        for attempt in range(3):
+            self._reserve(src.size)
+            staged.seek(0)
+            staged.truncate()
+            oid = hashlib.sha1(f"blob {src.size}\0".encode(), usedforsecurity=False)
+            sha = hashlib.sha256()
+            try:
+                for block in self.hf.read(self.commit, path, src.size):
+                    self._count(len(block), read=True, put=False, retry=attempt > 0)
+                    sha.update(block)
+                    oid.update(block)
+                    staged.write(block)
+            except RemoteError as exc:
+                if not exc.transient or attempt == 2:
+                    raise
+                self.cancel.wait(0.25 * 2**attempt)
+                continue
+            if staged.tell() != src.size or oid.hexdigest() != src.git_oid:
+                raise ValueError(f"HF 普通文件与计划的 Git 对象不匹配 {path}")
+            return replace(src, sha256=sha.hexdigest(), evidence="computed")
+        raise AssertionError("unreachable")
+
+    def _git_action(self, row: dict, action: str) -> dict:
+        """MS may require an LFS OID before accepting a regular HF file."""
+        path = row["path"]
+        # At most one regular file is staged at a time. Inline actions fit in memory.
+        with SpooledTemporaryFile(max_size=MAX_BODY, mode="w+b") as staged:
+            f = self._read_git(path, File(**row["source"]), staged)
+            if row.get("require_match") and f.sha256 != row["target"]["sha256"]:
+                raise ValueError(
+                    f"首次接管发现目标内容不同 {path}，请核对后终止并用 --overwrite-path 重新规划"
+                )
+            self.git_sha256[path] = hex_id(f.sha256)
+            if row["storage"] == "git":
+                staged.seek(0)
+                return inline(path, self._inline(path, staged.read()), action)
+            self._prepare(row, f, staged)
+            return pointer(path, f, action)
+
+    def _prepare(
+        self, row: dict, f: File, staged: SpooledTemporaryFile[bytes] | None = None
+    ) -> bytes | None:
         sha = hex_id(f.sha256)
         for attempt in range(3):
             if self.cancel.is_set():
@@ -134,18 +209,7 @@ class Transfer:
                 if row["storage"] == "git":
                     self._reserve(f.size)
                     data = b"".join(self._body(row["path"], f, attempt > 0, False))
-                    if b"\r\n" in data:
-                        # Diagnostic only. Never send the converted bytes or use
-                        # this digest as evidence of a successful verification.
-                        normalized = data.replace(b"\r\n", b"\n")
-                        self.lf_digests[row["path"]] = {
-                            "size": len(normalized),
-                            "sha256": hashlib.sha256(normalized).hexdigest(),
-                        }
-                    with self.mutex:
-                        self.metrics.inline_bytes += len(data)
-                        self.realized[row["path"]] = "INLINE"
-                    return data
+                    return self._inline(row["path"], data)
                 self.guard()
                 with self.mutex:
                     self.metrics.blob_requests += 1
@@ -153,13 +217,16 @@ class Transfer:
                 if url is None:
                     with self.mutex:
                         self.metrics.reused_bytes += f.size
-                        self.realized[row["path"]] = "REUSE"
+                        self.realized[row["path"]] = (
+                            "REUSE" if staged is None else "REFERENCE"
+                        )
                     return None
                 if row["transfer"] == "REUSE":
                     raise ValueError("未确认可复用对象，额外传输需要重新审阅")
                 self.guard()
-                self._reserve(f.size)
-                body = self._body(row["path"], f, attempt > 0, True)
+                if staged is None:
+                    self._reserve(f.size)
+                body = self._body(row["path"], f, attempt > 0, True, staged)
                 try:
                     self._put(url, f.size, body)
                     # A transport can return before consuming the iterator. Exhaust
@@ -190,12 +257,17 @@ class Transfer:
                 self.metrics.put_window_seconds += self._last_put - self._first_put
 
     def _batch(self, number: int) -> list[dict]:
-        """Negotiate once per unique object, then read inline bytes near commit time."""
+        """Check first-adoption conditions before starting any weight transfers."""
         rows = [r for r in self.plan["files"] if r["batch"] == number]
+        guarded = {
+            row["path"]: self._git_action(row, "update")
+            for row in rows
+            if row.get("require_match")
+        }
         unique: dict[str, dict] = {}
         aliases = []
         for row in rows:
-            if row["storage"] == "lfs":
+            if row["storage"] == "lfs" and row["source"]["sha256"]:
                 key = row["source"]["sha256"]
                 if key in self.ready or key in unique:
                     aliases.append(row)
@@ -203,7 +275,8 @@ class Transfer:
                     unique[key] = row
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             futures = {
-                pool.submit(self._prepare, row): key for key, row in unique.items()
+                pool.submit(self._prepare, row, File(**row["source"])): key
+                for key, row in unique.items()
             }
             try:
                 for future in as_completed(futures):
@@ -221,8 +294,12 @@ class Transfer:
         actions = []
         for row in rows:
             action = row["publish"].lower()
-            if row["storage"] == "git":
-                data = self._prepare(row)
+            if row["path"] in guarded:
+                actions.append(guarded[row["path"]])
+            elif not row["source"]["sha256"]:
+                actions.append(self._git_action(row, action))
+            elif row["storage"] == "git":
+                data = self._prepare(row, File(**row["source"]))
                 assert data is not None
                 actions.append(inline(row["path"], data, action))
             else:

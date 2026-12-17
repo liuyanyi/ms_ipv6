@@ -10,7 +10,7 @@ from ms_io.sync.model import File, Head, repo_id
 from ms_io.sync.plan import make_plan, plan_id, validate_plan
 from ms_io.sync.snapshot import compare
 
-from .hub import sha
+from .hub import git_oid, sha
 from .replay_sync_history import replay
 
 
@@ -31,15 +31,20 @@ def build(src, dst, **options):
 
 
 def file(data):
-    """Hash small local bytes, not Git object IDs."""
-    return File(len(data), sha(data), "git", "computed")
+    """Represent an MS listing with a platform SHA-256."""
+    return File(len(data), sha(data), "git", "ms")
+
+
+def git_file(data):
+    """HF exposes an ordinary Git blob ID, not its content SHA-256."""
+    return File(len(data), None, "git", "unknown", git_oid=git_oid(data))
 
 
 def test_history_shaped_169_files_and_crlf_difference():
     # Synthetic sizes and names. No production manifests or weights are included.
     license_bytes = (b"line\r\n" * 20) + b"x" * 964
-    src = {"LICENSE": file(license_bytes)}
-    src.update({f"metadata-{i}": file(bytes([i])) for i in range(5)})
+    src = {"LICENSE": git_file(license_bytes)}
+    src.update({f"metadata-{i}": git_file(bytes([i])) for i in range(5)})
     src.update(
         {
             f"weights/{i}.bin": File(
@@ -48,17 +53,22 @@ def test_history_shaped_169_files_and_crlf_difference():
             for i in range(163)
         }
     )
-    dst = {p: File(v.size, v.sha256, v.storage, "ms") for p, v in src.items()}
+    dst = {
+        p: File(v.size, v.sha256, v.storage, "ms") for p, v in src.items() if v.sha256
+    }
+    dst.update({f"metadata-{i}": file(bytes([i])) for i in range(5)})
     dst["LICENSE"] = file(license_bytes.replace(b"\r\n", b"\n"))
     plan = build(src, dst)
-    report = compare(plan, dst)
+    hashes = {f"metadata-{i}": sha(bytes([i])) for i in range(5)}
+    hashes["LICENSE"] = sha(license_bytes)
+    report = compare(plan, dst, hashes)
     assert plan["summary"]["files"] == 169
     assert plan["summary"]["conflicts"] == 1
     assert report["matched"] == 168 and not report["verified"]
     assert report["mismatch"] == [
         {
             "path": "LICENSE",
-            "expected": src["LICENSE"].identity(),
+            "expected": file(license_bytes).identity(),
             "actual": dst["LICENSE"].identity(),
         }
     ]
@@ -131,7 +141,8 @@ def test_archive_replay_checks_both_sources_and_lfs_oid():
 
 
 def test_conflicts_only_explicit_paths_and_case_sensitive_scope():
-    old, new, other = map(file, [b"abc", b"123", b"456"])
+    old, new = map(git_file, [b"abc", b"123"])
+    other = file(b"4567")
     source = {
         "change": new,
         "gone": old,
@@ -142,16 +153,16 @@ def test_conflicts_only_explicit_paths_and_case_sensitive_scope():
         "x/TMP": old,
     }
     target = {
-        "change": old,
+        "change": file(b"abc"),
         "both": other,
         "takeover": other,
         "extra": other,
-        "x/ok": new,
-        "x/tmp": old,
+        "x/ok": file(b"123"),
+        "x/tmp": file(b"abc"),
     }
     options = {
         "prior_state": "a" * 64,
-        "baseline": {p: old.identity() for p in ("change", "gone", "both")},
+        "baseline": {p: file(b"abc").identity() for p in ("change", "gone", "both")},
         "ignore": ["x/TMP"],
     }
     plan = build(source, target, **options)
@@ -161,7 +172,7 @@ def test_conflicts_only_explicit_paths_and_case_sensitive_scope():
         "both": "CONFLICT",
         "takeover": "CONFLICT",
         "new": "CREATE",
-        "x/ok": "SKIP",
+        "x/ok": "UPDATE",
         "extra": "EXTRA",
         "x/tmp": "EXTRA",
     }
@@ -176,7 +187,7 @@ def test_conflicts_only_explicit_paths_and_case_sensitive_scope():
 
 
 def test_plan_identity_replays_actions_and_statistics():
-    p = build({"a": file(b"a"), "b": file(b"b")}, {"a": file(b"x")})
+    p = build({"a": git_file(b"a"), "b": git_file(b"b")}, {"a": file(b"xx")})
     p["files"].reverse()
     p["created_at"] = "2026-01-01T00:00:00+00:00"
     assert validate_plan(p)["plan_id"] == p["plan_id"]
@@ -200,7 +211,7 @@ def test_plan_identity_replays_actions_and_statistics():
 
 
 def test_undeclared_actions_false_schema_and_repeated_paths():
-    plan = build({"a": file(b"ok")}, {})
+    plan = build({"a": git_file(b"ok")}, {})
     for extra in (
         {"schema_version": True},
         {"files": plan["files"] * 2},
@@ -219,15 +230,15 @@ def test_storage_and_batch_limits_before_publish():
         storage("sample.txt", 65536) == "git" and storage("sample.txt", 65537) == "lfs"
     )
     assert storage("weights.PT", 1) == "lfs"
-    huge = File(MAX_BODY, "0" * 64, "git", "computed")
+    huge = File(MAX_BODY, None, "git", "unknown", git_oid="1" * 40)
     assert build({"config.json": huge}, {})["summary"]["blocked"] == 1
-    rows = {str(i): file(b"") for i in range(256)}
+    rows = {str(i): git_file(b"") for i in range(256)}
     with pytest.raises(ValueError, match="allow-batches"):
         build(rows, {})
     plan = build(rows, {}, allow_batches=True)
     assert plan["summary"]["batches"] == 2
     assert [r["batch"] for r in plan["files"]] == [1] * 255 + [2]
-    inline = File(4 * 1024 * 1024, "0" * 64, "git", "computed")
+    inline = File(4 * 1024 * 1024, None, "git", "unknown", git_oid="1" * 40)
     assert (
         build({"config.json": inline, "a/README.md": inline}, {}, allow_batches=True)[
             "summary"
@@ -255,7 +266,7 @@ def test_explicit_hf_uris_only(uri):
 
 
 def test_no_control_or_structural_collisions_even_outside_filters():
-    f = file(b"x")
+    f = git_file(b"x")
     for src, dst in [
         ({"data": f, ".sync/lock.json": f}, {}),
         ({"data": f}, {".sync/foreign": f}),

@@ -42,7 +42,10 @@ def test_pinned_publication_lost_responses_and_incremental_update(peer):
     assert all(r.method == "GET" for r in hub.requests)
     new = plan_from_sites(hf, ms)
     assert new["summary"]["logical_bytes"] == 5
-    assert [f["path"] for f in new["files"] if f["publish"] == "UPDATE"] == ["LICENSE"]
+    assert [f["path"] for f in new["files"] if f["publish"] == "UPDATE"] == [
+        "LICENSE",
+        "empty.txt",
+    ]
     assert Executor(hf, ms, new).run()["verified"]
     assert hub.files()["LICENSE"] == b"new\r\n"
     hub.update({"LICENSE": None})
@@ -290,21 +293,21 @@ def test_crlf_failure_and_extra_preserve_old_state(peer):
     assert plan_from_sites(hf, ms)["summary"]["conflicts"] == 1
 
 
-def test_missing_hash_bounded_and_cannot_be_force_overwritten(peer):
+def test_missing_ms_digest_cannot_be_filled_or_force_overwritten(peer):
     hub, client = peer
     hf, ms = hub.connect(client)
-    unknown = plan_from_sites(hf, ms, hash_budget=0)
-    assert unknown["summary"]["blocked"] == 1
-    with pytest.raises(ValueError, match="证据"):
-        Executor(hf, ms, unknown).run()
     hub.update(hub.hf[SOURCE_SHA])
     hub.no_digest = {"LICENSE"}
-    plan = plan_from_sites(hf, ms, hash_budget=12)
-    assert plan["summary"]["skip_bytes"] == 12
-    assert inspect_target(ms, plan, hash_budget=0)["unverifiable"] == ["LICENSE"]
-    assert inspect_target(ms, plan, hash_budget=6)["verified"]
-    report = inspect_target(ms, plan, hash_budget=6, rehash=True)
-    assert not report["verified"] and report["hash_bytes"] == 6
+    plan = plan_from_sites(hf, ms)
+    assert plan["summary"]["blocked"] == 1 and plan["summary"]["skip_bytes"] == 6
+    with pytest.raises(ValueError, match="证据"):
+        Executor(hf, ms, plan).run()
+    with pytest.raises(ValueError, match="覆盖"):
+        plan_from_sites(hf, ms, overwrite=["LICENSE"])
+    assert inspect_target(ms, plan)["unverifiable"] == ["LICENSE", "empty.txt"]
+    assert not any(
+        "/resolve/" in r.url.path or r.url.path.endswith("/repo") for r in hub.requests
+    )
 
 
 def test_missing_lfs_digest_blocks_success_and_resume_without_reading_target(peer):
@@ -313,7 +316,7 @@ def test_missing_lfs_digest_blocks_success_and_resume_without_reading_target(pee
     plan = plan_from_sites(hf, ms, allow=["a.bin"])
     hub.no_digest = {"a.bin"}
     report = Executor(hf, ms, plan).run()
-    assert report["uploaded_bytes"] == 3 and report["hash_bytes"] == 0
+    assert report["uploaded_bytes"] == 3
     assert report["unverifiable"] == ["a.bin"] and not report["verified"]
     assert LOCK in hub.files() and STATE not in hub.files()
     before = hub.head
@@ -481,13 +484,17 @@ def test_same_size_hash_mismatch_not_masked_by_identical_metadata(peer):
     hf, ms = hub.connect(client)
     hub.update(hub.hf[SOURCE_SHA])
     plan = plan_from_sites(hf, ms)
-    assert plan["summary"]["batches"] == 0
+    assert plan["summary"]["batches"] == 1
+    assert [r["path"] for r in plan["files"] if r.get("require_match")] == [
+        "LICENSE",
+        "empty.txt",
+    ]
     assert Executor(hf, ms, plan).run()["verified"]
     hub.update({"a.bin": b"def"})
     assert inspect_target(ms, plan)["mismatch"][0]["path"] == "a.bin"
     with pytest.raises(ValueError):
         Executor(hf, ms, plan).run()
-    assert len(hub.commits) == 2
+    assert len(hub.commits) == 3
 
 
 def test_concurrent_distinct_objects_and_cancelled_batch(peer):

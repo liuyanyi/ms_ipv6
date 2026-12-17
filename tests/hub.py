@@ -19,6 +19,13 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def git_oid(data: bytes) -> str:
+    """Git identifies blobs by hashing the object header and raw file."""
+    return hashlib.sha1(
+        b"blob %d\0" % len(data) + data, usedforsecurity=False
+    ).hexdigest()
+
+
 class Hub:
     """Independent Git-like snapshots with changesets, LFS storage and failure injection."""
 
@@ -83,7 +90,7 @@ class Hub:
                     f = {
                         "path": name,
                         "size": len(data),
-                        "oid": "b" * 40,
+                        "oid": git_oid(data),
                         "type": "file",
                     }
                     if name.endswith(".bin"):

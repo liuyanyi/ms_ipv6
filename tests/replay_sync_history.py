@@ -63,6 +63,7 @@ def replay(entries, preview, verification):
             for path, item in snapshot["ms"].items()
         }
         plan = make_plan(
+            schema_version=1,  # Archived manifests already have both sides' digests.
             source_uri="hf://offline/source",
             source_site="https://hf.invalid",
             ref=commit,

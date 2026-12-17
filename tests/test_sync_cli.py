@@ -41,7 +41,11 @@ def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, cli, capsys):
     hub, _ = peer
     path = str(tmp_path / "sync.json")
     cli("sync", "plan", SOURCE, TARGET, "-o", path)
-    assert read_plan(path)["kind"] == "sync"
+    plan = read_plan(path)
+    assert plan["kind"] == "sync" and plan["schema_version"] == 2
+    assert not any(
+        "/resolve/" in r.url.path or r.url.path.endswith("/repo") for r in hub.requests
+    )
     hub.requests.clear()
     assert "UNKNOWN" in cli("show", path) and not hub.requests
     initial = json.loads(cli("sync", "status", path, exit_code=2))
@@ -81,46 +85,44 @@ def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, cli, capsys):
     assert result["read_bytes"] == result["inline_bytes"] == 6
     assert result["uploaded_bytes"] == 0 and result["reused_bytes"] == 6
     hub.requests.clear()
-    verified = json.loads(
-        cli("sync", "status", path, "--rehash", "--hash-budget", "12")
-    )
-    assert verified["verified"] and verified["hash_bytes"] == 6
+    verified = json.loads(cli("sync", "status", path))
+    assert verified["verified"]
     assert verified["evidence"] == {
-        "LICENSE": "computed",
-        "empty.txt": "computed",
+        "LICENSE": "ms",
+        "empty.txt": "ms",
         "a.bin": "ms",
         "same.bin": "ms",
     }
     assert verified["baseline_recorded"] and not verified["lock"]
-    assert not any(
-        req.url.params.get("FilePath", "").endswith(".bin") for req in hub.requests
+    assert all(
+        req.url.params.get("FilePath", ".sync/").startswith(".sync/")
+        for req in hub.requests
     )
     assert all(
         req.method == "GET" and req.url.host == "ms.test" for req in hub.requests
     )
 
 
-def test_status_checks_file_contents_and_bounds_git_reads(peer, tmp_path, cli):
+def test_status_checks_file_contents_without_model_reads(peer, tmp_path, cli):
     hub, _ = peer
     path = str(tmp_path / "sync.json")
     cli("sync", "plan", SOURCE, TARGET, "-o", path)
     cli("sync", path)
     hub.requests.clear()
     hub.no_digest = {"LICENSE"}
-    metadata = json.loads(
-        cli("sync", "status", path, "--hash-budget", "0", exit_code=2)
-    )
-    assert metadata["unverifiable"] == ["LICENSE"] and metadata["hash_bytes"] == 0
-    checked = json.loads(cli("sync", "status", path))
-    assert checked["verified"] and checked["hash_bytes"] == 6
+    metadata = json.loads(cli("sync", "status", path, exit_code=2))
+    assert metadata["unverifiable"] == ["LICENSE"]
     hub.no_digest.add("a.bin")
-    missing = json.loads(cli("sync", "status", path, "--rehash", exit_code=2))
-    assert missing["unverifiable"] == ["a.bin"] and missing["hash_bytes"] == 6
-    assert missing["matched"] == 3 and missing["evidence"]["a.bin"] == "unknown"
+    missing = json.loads(cli("sync", "status", path, exit_code=2))
+    assert missing["unverifiable"] == ["LICENSE", "a.bin"]
+    assert missing["matched"] == 2 and missing["evidence"]["a.bin"] == "unknown"
     assert all(
         req.method == "GET" and req.url.host == "ms.test" for req in hub.requests
     )
-    assert not any(req.url.params.get("FilePath") == "a.bin" for req in hub.requests)
+    assert all(
+        req.url.params.get("FilePath", ".sync/").startswith(".sync/")
+        for req in hub.requests
+    )
 
     hub.no_digest.clear()
     hub.update({"a.bin": b"def", "LICENSE": None, "other": b"extra"})
@@ -201,7 +203,10 @@ def test_cli_rejects_mixed_modes_and_wrong_plan_types_before_io(
         ("sync", "verify", path),
         ("sync", "status", path, "--abort"),
         ("sync", "status", path, "--resume"),
-        ("sync", "status", path, "--hash-budget", "-1"),
+        ("sync", "status", path, "--hash-budget", "0"),
+        ("sync", "status", path, "--rehash"),
+        ("sync", "plan", SOURCE, TARGET, "-o", path, "--hash-budget", "10"),
+        ("sync", path, "--hash-budget", "0"),
         ("sync", path, "--rehash"),
         ("download", "test", str(legacy), "--local-dir", str(folder)),
         ("sync", path, "--single-writer"),

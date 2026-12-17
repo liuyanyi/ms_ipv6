@@ -20,7 +20,7 @@ from .sync import plan as sync_plan
 from .sync.execute import Executor, check_sites
 from .sync.hf import HuggingFace
 from .sync.ms import ModelScope
-from .sync.snapshot import DEFAULT_HASH_BUDGET, inspect_target, plan_from_sites
+from .sync.snapshot import inspect_target, plan_from_sites
 from .utils import setup_logging
 
 
@@ -118,14 +118,20 @@ def _download_options(command: _CommandParser, common: argparse.ArgumentParser) 
 
 
 def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> None:
-    plan = _planner(command, request, "只读生成 HF → MS 模型同步计划")
+    plan = _planner(
+        command,
+        request,
+        "只读取清单和控制文件。新计划重传 HF 普通文件，LFS 可跳过或复用。",
+    )
     plan.add_argument("source", help="hf://owner/repo")
     plan.add_argument("target", help="ms://owner/repo")
     plan.add_argument("-o", "--output", required=True, help="输出同步计划 JSON")
     plan.add_argument("--revision", help="源分支、标签或完整提交")
     plan.add_argument("--target-revision", help="目标分支")
     plan.add_argument(
-        "--overwrite-path", action="append", help="允许覆盖指定冲突路径，可重复"
+        "--overwrite-path",
+        action="append",
+        help="允许覆盖指定冲突路径或首次接管时的同名文件，可重复",
     )
     plan.add_argument(
         "--create-private",
@@ -143,13 +149,6 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     plan.add_argument(
         "--allow-batches", action="store_true", help="允许分批发布，中间版本可见"
     )
-    plan.add_argument(
-        "--hash-budget",
-        type=int,
-        default=DEFAULT_HASH_BUDGET,
-        metavar="BYTES",
-        help="两端仅补算普通 Git 文件摘要，共用字节预算，默认 16 MiB",
-    )
 
     status = command.add_operation(
         "status",
@@ -157,27 +156,9 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
         "只读核对目标文件与计划，列出差异和锁。文件一致返回 0，有差异或无法核验返回 2。",
     )
     status.add_argument("plan_file", help="同步计划 JSON")
-    status.add_argument(
-        "--hash-budget",
-        type=int,
-        default=DEFAULT_HASH_BUDGET,
-        metavar="BYTES",
-        help="仅补算目标普通 Git 文件摘要，默认 16 MiB。LFS 文件只用平台摘要",
-    )
-    status.add_argument(
-        "--rehash",
-        action="store_true",
-        help="重新读取普通 Git 文件计算 SHA-256，预算不足的普通文件标为不可核验",
-    )
 
     command.add_argument("plan_file", help="同步计划 JSON")
     command.add_argument("--workers", type=int, help="并行传输线程数，默认 1")
-    command.add_argument(
-        "--hash-budget",
-        type=int,
-        metavar="BYTES",
-        help="仅补算普通 Git 文件摘要，核验字节预算默认 16 MiB",
-    )
     command.add_argument(
         "--transfer-budget",
         type=int,
@@ -251,17 +232,13 @@ def _validate_options(
     workers = getattr(args, "workers", None)
     if getattr(args, "timeout", 1) < 1 or (workers is not None and workers < 1):
         parser.error("--workers 和 --timeout 必须为正整数")
-    if (getattr(args, "hash_budget", 0) or 0) < 0:
-        parser.error("--hash-budget 不得为负")
     if (getattr(args, "transfer_budget", 0) or 0) < 0:
         parser.error("--transfer-budget 不得为负")
     if args.command == "sync" and args.operation == "run":
         if args.run_id is not None and not (args.resume or args.abort):
             parser.error("--run-id 只能与 --resume 或 --abort 一起使用")
-        if args.abort and any(
-            v is not None for v in (workers, args.hash_budget, args.transfer_budget)
-        ):
-            parser.error("--abort 只移除锁，不接受并发或传输、核验预算选项")
+        if args.abort and (workers is not None or args.transfer_budget is not None):
+            parser.error("--abort 只移除锁，不接受并发或传输预算选项")
 
 
 def _sync(args: argparse.Namespace) -> None:
@@ -282,7 +259,6 @@ def _sync(args: argparse.Namespace) -> None:
                 license_id=args.license_id,
                 allow_batches=args.allow_batches,
                 allow_lfs_attributes=args.allow_lfs_attributes,
-                hash_budget=args.hash_budget,
             )
             Path(args.output).write_text(
                 json.dumps(result, ensure_ascii=False, indent=2) + "\n",
@@ -301,9 +277,6 @@ def _sync(args: argparse.Namespace) -> None:
                 plan,
                 workers=args.workers or 1,
                 transfer_budget=args.transfer_budget,
-                hash_budget=args.hash_budget
-                if args.hash_budget is not None
-                else DEFAULT_HASH_BUDGET,
             )
             try:
                 if args.abort:
@@ -325,9 +298,7 @@ def _sync(args: argparse.Namespace) -> None:
                 raise
         else:
             check_sites(hf, ms, plan)
-            report = inspect_target(
-                ms, plan, hash_budget=args.hash_budget, rehash=args.rehash
-            )
+            report = inspect_target(ms, plan)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         if not report["verified"]:
             raise SystemExit(2)

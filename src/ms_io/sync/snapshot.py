@@ -1,56 +1,13 @@
 """Read-only planning and file comparison against a pinned target snapshot."""
 
-import hashlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-from ..plans import patterns, selected
+from ..plans import selected
 from .hf import HuggingFace
-from .model import LOCK, STATE, TOOLS, File, Head, Tree, hex_id, revision
+from .model import LOCK, STATE, TOOLS, Head, Tree, hex_id, revision
 from .ms import ModelScope
 from .plan import make_plan
-from .state import Control, read_control, records, user_files
-
-DEFAULT_HASH_BUDGET = 16 * 1024 * 1024
-
-
-@dataclass
-class HashBudget:
-    """A cumulative cap for optional file reads, excluding tree and tool metadata."""
-
-    remaining: int
-    used: int = 0
-
-    def fill(
-        self,
-        site: HuggingFace | ModelScope,
-        commit: str,
-        tree: Tree,
-        scope: dict,
-        *,
-        rehash: bool = False,
-    ) -> Tree:
-        """Read only confirmed Git files. LFS and unknown storage keep platform evidence."""
-        out = tree.copy()
-        for path in sorted(tree, key=lambda p: (tree[p].size, p)):
-            f = tree[path]
-            if (
-                f.storage != "git"
-                or path in TOOLS
-                or not selected(path, scope)
-                or (f.sha256 and not rehash)
-            ):
-                continue
-            if f.size > self.remaining:
-                if rehash:
-                    out[path] = replace(f, sha256=None, evidence="unknown")
-                continue
-            self.remaining -= f.size
-            self.used += f.size
-            sha = hashlib.sha256()
-            for chunk in site.read(commit, path, f.size):
-                sha.update(chunk)
-            out[path] = replace(f, sha256=sha.hexdigest(), evidence="computed")
-        return out
+from .state import Control, git_digest_paths, read_control, source_file, user_files
 
 
 @dataclass
@@ -76,6 +33,8 @@ class Snapshot:
             and lock["source_commit"] == plan["source"]["commit"]
             and lock["target_start"] == target["commit"]
             and lock["completed"] <= plan["summary"]["batches"]
+            and lock.get("git_sha256", {}).keys()
+            == git_digest_paths(plan, lock["completed"])
             and self.head.branch == target["branch"]
             and self.head.visibility == target["visibility"]
             and self.control.fingerprint() == target["prior_state"]
@@ -111,14 +70,12 @@ def plan_from_sites(
     license_id: str | None = None,
     allow_batches: bool = False,
     allow_lfs_attributes: bool = False,
-    hash_budget: int = DEFAULT_HASH_BUDGET,
 ) -> dict:
-    """Collect metadata and limited raw hashes. Never POST or acquire locks."""
+    """Read only provider listings and control records, never model payloads."""
     if ref is not None:
         revision(ref)
     if branch is not None:
         revision(branch)
-    scope = {"allow": patterns(allow), "ignore": patterns(ignore)}
     target = observe(ms, branch, allow_missing=create_private)
     if target.control.lock:
         raise ValueError(
@@ -126,13 +83,8 @@ def plan_from_sites(
         )
     commit, source = hf.snapshot(ref)
     user_files(source, source=True)
-    budget = HashBudget(hash_budget)
-    source = budget.fill(hf, commit, source, scope)
-    tree = target.tree
-    if target.head.commit:
-        tree = budget.fill(ms, target.commit, tree, scope)
-        if ms.head(target.head.branch) != target.head:
-            raise ValueError("规划期间目标发生变更")
+    if target.head.commit and ms.head(target.head.branch) != target.head:
+        raise ValueError("规划期间目标发生变更")
     return make_plan(
         source_uri=hf.uri,
         source_site=hf.site,
@@ -142,7 +94,7 @@ def plan_from_sites(
         target_uri=ms.uri,
         target_site=ms.site,
         head=target.head,
-        target=tree,
+        target=target.tree,
         baseline=target.control.baseline(hf.uri, hf.site),
         prior_state=target.control.fingerprint(),
         allow=allow,
@@ -155,9 +107,10 @@ def plan_from_sites(
     )
 
 
-def compare(plan: dict, tree: Tree) -> dict:
+def compare(plan: dict, tree: Tree, git_sha256: dict[str, str] | None = None) -> dict:
     """Compare the entire declared scope, including skipped files, with fresh evidence."""
-    expected = {r["path"]: File(**r["source"]) for r in plan["files"] if r["source"]}
+    hashes = git_sha256 or {}
+    expected = {r["path"]: source_file(r, hashes) for r in plan["files"] if r["source"]}
     actual = {p: f for p, f in user_files(tree).items() if selected(p, plan["scope"])}
     report: dict = {
         "missing": [],
@@ -191,47 +144,36 @@ def compare(plan: dict, tree: Tree) -> dict:
     return report
 
 
-def inspect_target(
-    ms: ModelScope,
-    plan: dict,
-    *,
-    hash_budget: int = DEFAULT_HASH_BUDGET,
-    rehash: bool = False,
-) -> dict:
+def inspect_target(ms: ModelScope, plan: dict) -> dict:
     """Compare files against the plan and report the lock without changing it."""
     target = plan["target"]
     snap = observe(ms, target["branch"], allow_missing=target["commit"] is None)
     if snap.head.visibility != target["visibility"]:
         raise ValueError("目标可见性已变化")
-    budget = HashBudget(hash_budget)
-    tree = snap.tree
-    if snap.head.commit:
-        tree = budget.fill(ms, snap.commit, snap.tree, plan["scope"], rehash=rehash)
-    report = compare(plan, tree)
     lock = snap.control.lock
-    state = snap.control.state
+    matches = snap.matches_lock(plan)
+    hashes = snap.control.recorded_digests(plan)
     recorded = bool(
-        state
+        hashes is not None
         and not lock
-        and state["plan_id"] == plan["plan_id"]
         and snap.tree[STATE].last_change == snap.head.commit
-        and records(plan, state["content_commit"]) == (state, snap.control.manifest)
     )
     completed = None
-    matches = snap.matches_lock(plan)
     if lock:
         completed = lock["completed"] if matches else None
+        if matches:
+            hashes = lock.get("git_sha256", {})
     elif recorded:
         completed = plan["summary"]["batches"]
     elif snap.head.commit == target["commit"]:
         completed = 0
+    report = compare(plan, snap.tree, hashes)
     if ms.head(target["branch"], allow_missing=target["commit"] is None) != snap.head:
         raise ValueError("核验期间目标分支已移动")
     return {
         **report,
         "plan_id": plan["plan_id"],
         "commit": snap.head.commit,
-        "hash_bytes": budget.used,
         "tools": sorted(TOOLS.intersection(snap.tree)),
         "lock": (
             {
