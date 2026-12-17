@@ -80,12 +80,23 @@ def source_file(row: dict, git_sha256: dict[str, str]) -> File:
     return src
 
 
-def _read(ms: ModelScope, tree: Tree, commit: str, path: str) -> dict:
+def _read(
+    ms: ModelScope, tree: Tree, commit: str, path: str, known: dict | None = None
+) -> dict:
     file = tree[path]
     if file.storage != "git":
         raise ValueError(f"远端状态文件必须是普通 Git 文件 {path}")
     if file.size > MAX_BODY:
         raise ValueError("远端状态文件超出预算")
+    # A previous validated baseline can supply the exact same canonical bytes.
+    # Check the fresh listing every time. The lock always gets a new read.
+    if known is not None and file.sha256:
+        cached = canonical(known)
+        if (
+            len(cached) == file.size
+            and hashlib.sha256(cached).hexdigest() == file.sha256
+        ):
+            return known
     raw = b"".join(ms.read(commit, path, file.size))
     if file.sha256 and hashlib.sha256(raw).hexdigest() != file.sha256:
         raise ValueError("状态文件摘要不匹配")
@@ -142,7 +153,13 @@ class Control:
         return hashes
 
 
-def read_control(ms: ModelScope, tree: Tree, commit: str, branch: str) -> Control:
+def read_control(
+    ms: ModelScope,
+    tree: Tree,
+    commit: str,
+    branch: str,
+    previous: Control | None = None,
+) -> Control:
     """Read the control directory at exactly the same commit as the data."""
     user_files(tree)
     out = Control()
@@ -181,8 +198,10 @@ def read_control(ms: ModelScope, tree: Tree, commit: str, branch: str) -> Contro
         return out
     if STATE not in tree or MANIFEST not in tree:
         raise ValueError("成功基线不完整")
-    state = _read(ms, tree, commit, STATE)
-    manifest = _read(ms, tree, commit, MANIFEST)
+    state = _read(ms, tree, commit, STATE, previous.state if previous else None)
+    manifest = _read(
+        ms, tree, commit, MANIFEST, previous.manifest if previous else None
+    )
     if state.keys() != {
         "format",
         "plan_id",

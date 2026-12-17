@@ -36,11 +36,22 @@ class Metrics:
     commit_bytes: int = 0
     commit_seconds: float = 0
     commit_wait_seconds: float = 0
+    commit_sleep_seconds: float = 0
+    commit_head_seconds: float = 0
     commit_polls: int = 0
+    commit_stale_polls: int = 0
 
     def report(self) -> dict:
         """Produce a portable report, without provider responses."""
-        return asdict(self)
+        return {
+            **asdict(self),
+            "commit_reconcile_seconds": max(
+                0.0,
+                self.commit_wait_seconds
+                - self.commit_sleep_seconds
+                - self.commit_head_seconds,
+            ),
+        }
 
 
 class Transfer:

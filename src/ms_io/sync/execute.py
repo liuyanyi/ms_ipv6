@@ -8,7 +8,7 @@ from .actions import check_budget, inline
 from .attributes import ATTRIBUTES, check_append
 from .hf import HuggingFace
 from .http import RemoteError
-from .model import LOCK, STATE, File
+from .model import LOCK, STATE, File, Head
 from .ms import ModelScope
 from .plan import outside_hash, validate_plan
 from .snapshot import (
@@ -19,6 +19,10 @@ from .snapshot import (
 )
 from .state import final_actions, lock_data, records, source_file, user_files
 from .transfer import Transfer
+
+# Keep the original 35.5 s total sleep allowance, limiting the longest
+# gap between branch observations to four seconds. Never retry the POST.
+POLL_DELAYS = (0, 0.5, 1, 2) + (4,) * 8
 
 
 def check_sites(hf: HuggingFace, ms: ModelScope, plan: dict) -> None:
@@ -194,18 +198,47 @@ class Executor:
         finally:
             metrics.commit_seconds += time.monotonic() - start
         sent = time.monotonic()
-        for pause in (0, 0.5, 1, 2, 4, 6, 10, 12):
-            time.sleep(pause)
-            metrics.commit_polls += 1
+        try:
+            self._reconcile(actions, label, marker, before, expected)
+        finally:
+            metrics.commit_wait_seconds += time.monotonic() - sent
+
+    def _poll_head(self, pause: float) -> Head:
+        """Account for deliberate backoff independently of provider latency."""
+        metrics = self.transfer.metrics
+        if pause:
+            start = time.monotonic()
             try:
-                head = self.ms.head(self.branch)
+                time.sleep(pause)
+            finally:
+                metrics.commit_sleep_seconds += time.monotonic() - start
+        metrics.commit_polls += 1
+        start = time.monotonic()
+        try:
+            return self.ms.head(self.branch)
+        finally:
+            metrics.commit_head_seconds += time.monotonic() - start
+
+    def _reconcile(
+        self,
+        actions: list[dict],
+        label: str,
+        marker: dict | None,
+        before: str,
+        expected: str | None,
+    ) -> None:
+        """Accept only the observed new tip and its matching immutable records."""
+        for pause in POLL_DELAYS:
+            try:
+                head = self._poll_head(pause)
                 if head.visibility != self.target["visibility"]:
                     raise ValueError("发布期间仓库可见性已变化")
                 if head.commit == before:
+                    self.transfer.metrics.commit_stale_polls += 1
                     continue
                 if expected and head.commit != expected:
                     raise ValueError("提交后出现计划外分支头")
-                snap = snapshot_at(self.ms, head)
+                snap = snapshot_at(self.ms, head, previous=self.current.control)
             except RemoteError as exc:
                 if exc.status != 404 and not exc.transient:
                     raise
@@ -249,7 +282,6 @@ class Executor:
             elif not self._success(snap, before):
                 continue
             self.current = snap
-            metrics.commit_wait_seconds += time.monotonic() - sent
             return
         raise ValueError(
             "提交结果未确认，禁止盲重试。请使用 ms-io sync status 核对目标和锁"

@@ -1,0 +1,252 @@
+"""Branch discovery, publication checks and timing with no network access."""
+
+import base64
+
+import httpx
+import pytest
+
+from ms_io.sync.execute import Executor
+from ms_io.sync.git_refs import ADVERTISEMENT
+from ms_io.sync.http import RemoteError
+from ms_io.sync.model import LOCK
+from ms_io.sync.ms import ModelScope
+from ms_io.sync.snapshot import inspect_target, plan_from_sites
+
+from .hub import TARGET
+
+
+def packet(line):
+    return f"{len(line) + 4:04x}".encode() + line
+
+
+SERVICE = packet(b"# service=git-upload-pack\n") + b"0000"
+HEAD = packet(b"a" * 40 + b" HEAD\0multi_ack symref=HEAD:refs/heads/master\n")
+MASTER = packet(b"b" * 40 + b" refs/heads/master\n")
+
+
+def advertisement(data):
+    return httpx.Response(200, content=data, headers={"Content-Type": ADVERTISEMENT})
+
+
+def test_anonymous_default_site_reads_exact_git_branch(monkeypatch):
+    monkeypatch.delenv("MODELSCOPE_API_TOKEN", raising=False)
+    monkeypatch.delenv("MODELSCOPE_ENDPOINT", raising=False)
+    branch = "dev/样本"
+    calls = []
+
+    def respond(req):
+        calls.append(req.url.path)
+        assert req.url.host == "modelscope.cn" and req.method == "GET"
+        assert "authorization" not in req.headers and "cookie" not in req.headers
+        if req.url.path == "/api/v1/models/test/copy":
+            return httpx.Response(
+                200, json={"Data": {"Visibility": 5, "DefaultBranch": branch}}
+            )
+        assert req.url.path == "/test/copy.git/info/refs"
+        # No trailing LF is also legal. Neither HEAD nor a same-name tag is a branch.
+        return advertisement(
+            packet(b"# service=git-upload-pack")
+            + b"0000"
+            + HEAD
+            + packet(b"b" * 40 + b" refs/heads/" + branch.encode())
+            + packet(b"c" * 40 + b" refs/tags/" + branch.encode())
+            + b"0000"
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        head = ModelScope(client, TARGET).head()
+    assert head.branch == branch and head.visibility == "public"
+    assert head.commit == "b" * 40 and len(calls) == 2
+
+
+def use_git(hub, monkeypatch, respond):
+    """The mock site mimics MS China and deliberately rejects REST head reads."""
+    monkeypatch.setattr("ms_io.sync.ms.GIT_REF_SITES", {"https://ms.test"})
+
+    def intercept(req):
+        assert req.url.path != "/api/v1/login"
+        assert not req.url.path.endswith("/revisions")
+        if req.url.path == "/test/copy.git/info/refs":
+            assert req.url.host == "ms.test" and req.method == "GET"
+            assert dict(req.url.params) == {"service": "git-upload-pack"}
+            assert (
+                req.headers["Authorization"]
+                == "Basic " + base64.b64encode(b"oauth2:ms-secret").decode()
+            )
+            assert "cookie" not in req.headers
+            return respond()
+
+    hub.fail = intercept
+
+
+def current(hub):
+    return advertisement(
+        SERVICE + HEAD + packet(hub.head.encode() + b" refs/heads/master\n") + b"0000"
+    )
+
+
+def test_fresh_branch_used_for_plan_guards_lost_replies_and_status(peer, monkeypatch):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.lose = {"lock", "batch", "verified"}
+    use_git(hub, monkeypatch, lambda: current(hub))
+    trace = []
+    ms.trace = trace.append
+    plan = plan_from_sites(hf, ms)
+    assert plan["target"]["commit"] == hub.head
+    assert len(trace) == sum(r.url.host == "ms.test" for r in hub.requests)
+    assert "secret" not in str(trace) and hub.head not in str(trace)
+    result = Executor(hf, ms, plan).run()
+    assert len(hub.commits) == result["commit_polls"] == 3
+    assert result["commit_stale_polls"] == result["commit_sleep_seconds"] == 0
+    assert result["verified"] and result["baseline_recorded"]
+    hub.requests.clear()
+    assert inspect_target(ms, plan)["verified"]
+    assert Executor(hf, ms, plan).run()["commit"] == hub.head
+    assert all(r.method == "GET" for r in hub.requests)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"# service=git-upload-pack\n0000" + HEAD + MASTER + b"0000",
+        SERVICE + HEAD + MASTER,  # Missing final flush
+        SERVICE + HEAD + MASTER + b"0000" + MASTER,
+        SERVICE + HEAD + MASTER + MASTER + b"0000",
+        SERVICE + HEAD + packet(b"b" * 40 + b" refs/tags/master") + b"0000",
+        SERVICE + HEAD + packet(b"b" * 40 + b" refs/heads/master-old") + b"0000",
+        SERVICE + HEAD + packet(b"0" * 40 + b" refs/heads/master") + b"0000",
+        SERVICE + HEAD + packet(b"abcd refs/heads/master") + b"0000",
+        SERVICE + HEAD + MASTER + b"fffftruncated",
+        SERVICE + HEAD + MASTER + b"xyz",
+        SERVICE + HEAD + MASTER + b"0001",
+        SERVICE + HEAD + MASTER + b"0000" + b"0000",
+    ],
+)
+def test_bad_git_advertisement_never_falls_back_to_stale_rest(peer, monkeypatch, data):
+    hub, client = peer
+    _, ms = hub.connect(client)
+    use_git(hub, monkeypatch, lambda: advertisement(data))
+    with pytest.raises(ValueError, match="Git|分支"):
+        ms.head("master")
+
+
+def test_ref_response_rejects_redirects_auth_failure_html_and_oversize(
+    peer, monkeypatch
+):
+    hub, client = peer
+    _, ms = hub.connect(client)
+    for response in (
+        httpx.Response(302, headers={"location": "https://other.test/secret"}),
+        httpx.Response(403, content=b"secret"),
+        httpx.Response(200, text="secret"),
+    ):
+        use_git(hub, monkeypatch, lambda response=response: response)
+        with pytest.raises(ValueError) as error:
+            ms.head()
+        assert "secret" not in str(error.value)
+    assert all(req.url.host == "ms.test" for req in hub.requests)
+    monkeypatch.setattr("ms_io.sync.git_refs.MAX_REF_BYTES", 32)
+    use_git(hub, monkeypatch, lambda: current(hub))
+    with pytest.raises(ValueError, match="过大"):
+        ms.head()
+
+
+def test_permission_change_stops_before_git_and_unexpected_tip_stops_after_post(
+    peer, monkeypatch
+):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    plan = plan_from_sites(hf, ms)
+
+    def advance():
+        if hub.commits:
+            hub.update({"elsewhere": b"change"})
+        return current(hub)
+
+    use_git(hub, monkeypatch, advance)
+    hub.unauthorized = True
+    hub.requests.clear()
+    with pytest.raises(RemoteError):
+        Executor(hf, ms, plan).run()
+    assert len(hub.requests) == 1 and not hub.commits
+    hub.unauthorized = False
+    with pytest.raises(ValueError, match="计划外分支头"):
+        Executor(hf, ms, plan).run()
+    assert len(hub.commits) == 1 and LOCK in hub.files()
+
+
+class Clock:
+    """Isolate the publishing loop from wall-clock scheduling."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.pauses = []
+
+    def monotonic(self):
+        return self.now
+
+    def process_time(self):
+        return 0.0
+
+    def sleep(self, seconds):
+        self.pauses.append(seconds)
+        self.now += seconds
+
+
+def test_delayed_branch_head_only_polls_metadata(peer, monkeypatch):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    plan = plan_from_sites(hf, ms)
+    stale = []
+    reads = []
+    clock = Clock()
+    real_commit = ms.commit
+    real_head = ms.head
+    real_tree = ms.tree
+
+    def commit(branch, actions, message):
+        old = real_head(branch)
+        result = real_commit(branch, actions, message)
+        stale.extend([old] * 7)
+        return result
+
+    def head(*args, **kwargs):
+        clock.now += 0.125
+        return stale.pop() if stale else real_head(*args, **kwargs)
+
+    def tree(commit):
+        clock.now += 0.25
+        reads.append(commit)
+        return real_tree(commit)
+
+    monkeypatch.setattr(ms, "commit", commit)
+    monkeypatch.setattr(ms, "head", head)
+    monkeypatch.setattr(ms, "tree", tree)
+    monkeypatch.setattr("ms_io.sync.execute.time", clock)
+    result = Executor(hf, ms, plan).run()
+    assert result["verified"] and result["commit_polls"] == 24
+    assert result["commit_stale_polls"] == len(clock.pauses) == 21
+    assert len(reads) == 5 and max(clock.pauses) == 4
+    assert clock.pauses == [0.5, 1, 2, 4, 4, 4, 4] * 3
+    assert result["commit_sleep_seconds"] == 3 * 19.5
+    assert result["commit_head_seconds"] == 24 * 0.125
+    assert result["commit_reconcile_seconds"] == 3 * 0.25
+    assert result["commit_wait_seconds"] == 62.25
+
+
+def test_stale_tip_timeout_includes_backoff_without_resubmitting(peer, monkeypatch):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    plan = plan_from_sites(hf, ms)
+    original = ms.head()
+    clock = Clock()
+    monkeypatch.setattr("ms_io.sync.execute.time", clock)
+    monkeypatch.setattr(ms, "head", lambda *_args, **_kwargs: original)
+    runner = Executor(hf, ms, plan)
+    with pytest.raises(ValueError, match="提交结果未确认"):
+        runner.run()
+    metrics = runner.transfer.metrics.report()
+    assert metrics["commit_sleep_seconds"] == metrics["commit_wait_seconds"] == 35.5
+    assert metrics["commit_polls"] == metrics["commit_stale_polls"] == 12
+    assert len(hub.commits) == 1 and LOCK in hub.files()

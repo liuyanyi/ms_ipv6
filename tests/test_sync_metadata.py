@@ -96,6 +96,33 @@ def test_same_size_first_adoption_protects_existing_target(peer):
     assert inspect_target(ms, approved)["mismatch"][0]["path"] == "LICENSE"
 
 
+@pytest.mark.parametrize("case", ["unchanged", "changed", "no_digest"])
+def test_reconciliation_reuses_only_verified_baseline_bytes(peer, case):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    first = plan_from_sites(hf, ms, allow=["LICENSE"])
+    assert Executor(hf, ms, first).run()["verified"]
+    if case == "changed":
+        hub.ref = "d" * 40
+        hub.hf[hub.ref] = {"LICENSE": b"other!"}
+    elif case == "no_digest":
+        hub.no_digest = {STATE, MANIFEST}
+    plan = plan_from_sites(hf, ms, allow=["LICENSE"])
+    hub.requests.clear()
+    result = Executor(hf, ms, plan).run()
+    assert result["verified"] and result["baseline_recorded"]
+    reads = [
+        req.url.params["FilePath"]
+        for req in hub.requests
+        if req.url.host == "ms.test" and req.url.path.endswith("/repo")
+    ]
+    # The first snapshot and both new lock versions always come from the server.
+    assert reads.count(LOCK) == 2
+    assert reads.count(STATE) == (4 if case == "no_digest" else 2)
+    assert reads.count(MANIFEST) == {"unchanged": 1, "changed": 2, "no_digest": 4}[case]
+    assert inspect_target(ms, plan)["verified"]
+
+
 def test_same_size_publication_corruption_cannot_become_expected_digest(
     peer, monkeypatch
 ):

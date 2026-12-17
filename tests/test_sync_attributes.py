@@ -90,37 +90,3 @@ def test_attributes_never_masks_unplanned_mutation(peer, monkeypatch, new, unrel
     lock = json.loads(hub.files()[LOCK])
     with pytest.raises(ValueError, match="gitattributes|范围外"):
         Executor(hf, ms, plan).run(resume=True, expected_run_id=lock["run_id"])
-
-
-def test_delayed_branch_head_only_polls_metadata(peer, monkeypatch):
-    hub, client = peer
-    hf, ms = hub.connect(client)
-    plan = plan_from_sites(hf, ms)
-    stale = []
-    polls = []
-    reads = []
-    real_commit = ms.commit
-    real_head = ms.head
-    real_tree = ms.tree
-
-    def commit(branch, actions, message):
-        old = real_head(branch)
-        result = real_commit(branch, actions, message)
-        stale.extend([old] * 7)
-        return result
-
-    def head(*args, **kwargs):
-        return stale.pop() if stale else real_head(*args, **kwargs)
-
-    def tree(commit):
-        reads.append(commit)
-        return real_tree(commit)
-
-    monkeypatch.setattr(ms, "commit", commit)
-    monkeypatch.setattr(ms, "head", head)
-    monkeypatch.setattr(ms, "tree", tree)
-    monkeypatch.setattr("ms_io.sync.execute.time.sleep", polls.append)
-    result = Executor(hf, ms, plan).run()
-    assert result["verified"] and result["commit_polls"] == 24
-    assert result["commit_wait_seconds"] >= 0
-    assert len(polls) == 24 and len(reads) == 5
