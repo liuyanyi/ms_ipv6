@@ -7,7 +7,7 @@ from ..plans import canonical, selected
 from .actions import check_budget, inline
 from .attributes import ATTRIBUTES, check_append
 from .hf import HuggingFace
-from .http import RemoteError
+from .http import CHUNK, RemoteError
 from .model import LOCK, STATE, File, Head
 from .ms import ModelScope
 from .plan import outside_hash, validate_plan
@@ -182,10 +182,15 @@ class Executor:
         """Write once, then find the exact resulting marker even after a lost reply."""
         message = f"ms-io {label} " + self.plan["plan_id"]
         check_budget(actions, message)
-        self._guard(expected_owner)
+        metrics = self.transfer.metrics
+        start = time.monotonic()
+        try:
+            self._guard(expected_owner)
+        finally:
+            metrics.commit_guard_seconds += time.monotonic() - start
         before = self.current.commit
         start = time.monotonic()
-        metrics = self.transfer.metrics
+        metrics.commit_count += 1
         metrics.commit_bytes += len(
             canonical({"actions": actions, "commit_message": message})
         )
@@ -311,7 +316,9 @@ class Executor:
             self.current.commit,
             number,
             old["created_at"] if old and old["run_id"] == self.run_id else None,
-            git_sha256=self.transfer.git_sha256,
+            # A PUT may require locking partway through preparing batch one.
+            # Its staged hashes are not proof of published files.
+            git_sha256=self.transfer.git_sha256 if number else {},
         )
         actions.append(inline(LOCK, canonical(marker), "update" if old else "create"))
         self._commit(
@@ -337,11 +344,28 @@ class Executor:
             )
         return lock
 
-    def _acquire(self, *, resume: bool, expected_run_id: str | None) -> bool:
+    def _can_defer_lock(self) -> bool:
+        """Bound preparation without a lock to one chunk of serial Git reads."""
+        summary = self.plan["summary"]
+        return (
+            self.plan["schema_version"] == 2
+            and self.target["commit"] is not None
+            and self.batches <= 1
+            and not summary["extra"]
+            and not self.plan["policy"]["overwrite"]
+            and summary["read_upper_bytes"] <= CHUNK
+            and all(
+                row["source"]["storage"] == "git" and not row.get("require_match")
+                for row in self.plan["files"]
+                if row["batch"]
+            )
+        )
+
+    def _preflight(self, *, resume: bool, expected_run_id: str | None) -> bool:
+        """Check the pinned start, recovery marker or existing success before writing."""
         target = self.target
         self.current = self._observe_target()
         snap = self.current
-        owner = None
         if resume or snap.control.lock:
             lock = self._require_lock(expected_run_id)
             if not resume:
@@ -349,7 +373,6 @@ class Executor:
                     "目标分支已锁定。请先用 ms-io sync status 核对，确认旧进程已停止后"
                     "用 --resume 恢复或用 --abort 终止"
                 )
-            owner = lock["run_id"]
             self.completed = lock["completed"]
             self.transfer.git_sha256.update(lock.get("git_sha256", {}))
         elif snap.head.commit is None:
@@ -372,7 +395,6 @@ class Executor:
                 self._check_tree(0)
                 raise ValueError("目标起始提交与计划不同，请重新规划")
         self._check_tree(self.completed)
-        self._checkpoint(self.completed, [], expected_owner=owner)
         return True
 
     def abort(self, *, expected_run_id: str | None = None) -> dict:
@@ -390,14 +412,13 @@ class Executor:
         }
 
     def _verify(self) -> dict:
-        """Re-list, including all SKIP and REUSE files. Read only fixed content."""
-        tree = self.ms.tree(self.current.commit)
+        """Verify every file using the full listing just read at this exact commit."""
+        tree = self.current.tree
         report = compare(self.plan, tree, self.transfer.git_sha256)
         for mismatch in report["mismatch"]:
             if self.transfer.lf_digests.get(mismatch["path"]) == mismatch["actual"]:
                 mismatch["matches_after_crlf_to_lf"] = True
         self._check_outside(tree, self.completed)
-        self._guard()
         return report
 
     def run(self, *, resume: bool = False, expected_run_id: str | None = None) -> dict:
@@ -410,13 +431,26 @@ class Executor:
         summary = self.plan["summary"]
         if summary["blocked"] or summary["conflicts"]:
             raise ValueError("存在未解决的冲突或缺失证据，无法执行")
-        active = self._acquire(resume=resume, expected_run_id=expected_run_id)
+        metrics = self.transfer.metrics
+        active = self._preflight(resume=resume, expected_run_id=expected_run_id)
+        metrics.preflight_seconds = time.monotonic() - wall
         if active:
+            lock = self.current.control.lock
+            if lock or not self._can_defer_lock():
+                self._checkpoint(
+                    self.completed, [], expected_owner=lock["run_id"] if lock else None
+                )
+            elif self.batches:
+                # An inline update or confirmed pointer can create the lock and
+                # record the entire first batch in the same guarded commit.
+                self.transfer.lock_before_put = lambda: self._checkpoint(0, [])
             for number in range(self.completed + 1, self.batches + 1):
                 self._checkpoint(number, self.transfer.batch(number))
                 if number < self.batches:
                     self._check_tree(number)
+        start = time.monotonic()
         report = self._verify()
+        metrics.verify_seconds = time.monotonic() - start
         content_commit = (
             self.current.commit
             if active
@@ -424,13 +458,21 @@ class Executor:
         )
         if active and report["verified"]:
             self._commit(
-                final_actions(self.plan, content_commit, self.transfer.git_sha256),
+                final_actions(
+                    self.plan,
+                    content_commit,
+                    self.transfer.git_sha256,
+                    release_lock=self.current.control.lock is not None,
+                ),
                 "verified",
                 None,
             )
-            self._guard()
+        # The final commit already guards the head before writing. Also check
+        # the returned tip on verification failure and on read-only replay.
+        start = time.monotonic()
+        self._guard()
+        metrics.final_check_seconds = time.monotonic() - start
         elapsed = time.monotonic() - wall
-        metrics = self.transfer.metrics
         return {
             **report,
             "plan_id": self.plan["plan_id"],

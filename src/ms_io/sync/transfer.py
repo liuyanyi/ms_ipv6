@@ -30,16 +30,21 @@ class Metrics:
     inline_bytes: int = 0
     transfer_reserved_bytes: int = 0
     blob_requests: int = 0
+    preflight_seconds: float = 0
     prepare_seconds: float = 0
     put_window_seconds: float = 0
     peak_puts: int = 0
+    commit_count: int = 0
     commit_bytes: int = 0
+    commit_guard_seconds: float = 0
     commit_seconds: float = 0
     commit_wait_seconds: float = 0
     commit_sleep_seconds: float = 0
     commit_head_seconds: float = 0
     commit_polls: int = 0
     commit_stale_polls: int = 0
+    verify_seconds: float = 0
+    final_check_seconds: float = 0
 
     def report(self) -> dict:
         """Produce a portable report, without provider responses."""
@@ -77,6 +82,10 @@ class Transfer:
         self.commit = plan["source"]["commit"]
         self.workers = workers
         self.guard = guard
+        # Only a serial Git-only batch can reach negotiation before creating
+        # its first checkpoint. A real PUT still needs the lock first.
+        self.lock_before_put: Callable[[], None] | None = None
+        self._lock_seconds = 0.0
         self.transfer_budget = transfer_budget
         self.metrics = Metrics()
         self.cancel = Event()
@@ -234,6 +243,18 @@ class Transfer:
                     return None
                 if row["transfer"] == "REUSE":
                     raise ValueError("未确认可复用对象，额外传输需要重新审阅")
+                if self.lock_before_put is not None:
+                    start = time.monotonic()
+                    try:
+                        self.lock_before_put()
+                    except RemoteError as exc:
+                        # Never let the object retry loop repeat a lock POST.
+                        raise ValueError(
+                            "上传前未能确认锁，请用 ms-io sync status 核对"
+                        ) from exc
+                    finally:
+                        self._lock_seconds += time.monotonic() - start
+                    self.lock_before_put = None
                 self.guard()
                 if staged is None:
                     self._reserve(f.size)
@@ -259,11 +280,14 @@ class Transfer:
     def batch(self, number: int) -> list[dict]:
         """Include negotiation and retries in preparation, excluding publication."""
         self._first_put = None
+        self._lock_seconds = 0.0
         start = time.monotonic()
         try:
             return self._batch(number)
         finally:
-            self.metrics.prepare_seconds += time.monotonic() - start
+            self.metrics.prepare_seconds += (
+                time.monotonic() - start - self._lock_seconds
+            )
             if self._first_put is not None:
                 self.metrics.put_window_seconds += self._last_put - self._first_put
 

@@ -293,13 +293,19 @@ def records(
 
 
 def final_actions(
-    plan: dict, content_commit: str, git_sha256: dict[str, str]
+    plan: dict,
+    content_commit: str,
+    git_sha256: dict[str, str],
+    *,
+    release_lock: bool = True,
 ) -> list[dict]:
-    """Replace both baseline files and release the lock atomically."""
+    """Replace both baseline files and release any existing lock atomically."""
     state, manifest = records(plan, content_commit, git_sha256)
     action = "update" if plan["target"]["prior_state"] else "create"
-    return [
+    actions = [
         inline(STATE, canonical(state), action),
         inline(MANIFEST, canonical(manifest), action),
-        inline(LOCK, b"", "delete"),
     ]
+    if release_lock:
+        actions.append(inline(LOCK, b"", "delete"))
+    return actions

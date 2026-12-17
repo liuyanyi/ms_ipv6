@@ -284,9 +284,12 @@ def _sync(args: argparse.Namespace) -> None:
                     return
                 report = executor.run(resume=args.resume, expected_run_id=args.run_id)
             except (ValueError, OSError, KeyboardInterrupt) as error:
-                # An existing lock can reject this command before it attempts any write.
+                # A small batch may read HF before its first remote write.
                 transfer = getattr(executor, "transfer", None)
-                if transfer is not None and transfer.metrics.commit_bytes:
+                if transfer is not None and (
+                    transfer.metrics.commit_count
+                    or transfer.metrics.transfer_reserved_bytes
+                ):
                     partial = {
                         "plan_id": plan["plan_id"],
                         "incomplete": True,

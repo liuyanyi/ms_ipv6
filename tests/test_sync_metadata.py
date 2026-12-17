@@ -116,10 +116,10 @@ def test_reconciliation_reuses_only_verified_baseline_bytes(peer, case):
         for req in hub.requests
         if req.url.host == "ms.test" and req.url.path.endswith("/repo")
     ]
-    # The first snapshot and both new lock versions always come from the server.
-    assert reads.count(LOCK) == 2
-    assert reads.count(STATE) == (4 if case == "no_digest" else 2)
-    assert reads.count(MANIFEST) == {"unchanged": 1, "changed": 2, "no_digest": 4}[case]
+    # The first snapshot and the lock created with the batch come from MS.
+    assert reads.count(LOCK) == 1
+    assert reads.count(STATE) == (3 if case == "no_digest" else 2)
+    assert reads.count(MANIFEST) == {"unchanged": 1, "changed": 2, "no_digest": 3}[case]
     assert inspect_target(ms, plan)["verified"]
 
 
@@ -189,7 +189,7 @@ def test_wrong_source_git_oid_stops_before_publication(peer, name):
     hub.hf[SOURCE_SHA][name] = b"b" * size
     with pytest.raises(ValueError, match="Git"):
         Executor(hf, ms, plan).run()
-    assert set(hub.files()) == {LOCK} and not hub.blobs
+    assert not hub.commits and not hub.files() and not hub.blobs
     assert not any("/lfs/" in r.url.path for r in hub.requests)
 
 
@@ -229,9 +229,97 @@ def test_git_to_ms_lfs_reads_each_path_once_and_retries_from_staging(peer, monke
     again = plan_from_sites(hf, ms)
     assert_metadata_only(hub)
     assert not again["summary"]["skip_bytes"]
-    assert Executor(hf, ms, again).run()["verified"]
+    second = Executor(hf, ms, again).run()
+    assert second["verified"] and second["commit_count"] == 2
+    assert second["transfers"] == dict.fromkeys(hub.hf[SOURCE_SHA], "REFERENCE")
     assert source_reads(hub) == ["a.txt", "b.txt", "c.txt"]
     assert not any(r.method == "PUT" for r in hub.requests)
+
+
+def test_small_batch_recovers_lost_responses_and_rechecks_before_success(peer):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    plan = plan_from_sites(hf, ms, allow=["LICENSE"])
+    hub.lose = {"batch", "verified"}
+    result = Executor(hf, ms, plan).run()
+    assert result["verified"] and result["commit_count"] == len(hub.commits) == 2
+    assert [a["path"] for a in hub.commits[0]["actions"]] == ["LICENSE", LOCK]
+    assert hub.commits[0]["actions"][-1]["action"] == "create"
+    content = result["content_commit"]
+    marker = json.loads(hub.history[content][LOCK][0])
+    assert marker["parent"] == plan["target"]["commit"] and marker["completed"] == 1
+    assert marker["git_sha256"] == {"LICENSE": sha(b"line\r\n")}
+    assert STATE not in hub.history[content] and LOCK not in hub.files()
+    assert json.loads(hub.files()[STATE])["content_commit"] == content
+    assert Executor(hf, ms, plan).run()["commit_count"] == 0
+
+
+def test_empty_batch_commits_only_verified_baseline(peer):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.update({"a.bin": b"abc"})
+    plan = plan_from_sites(hf, ms, allow=["a.bin"])
+    assert plan["summary"]["batches"] == 0
+    hub.lose = {"verified"}
+    result = Executor(hf, ms, plan, transfer_budget=0).run()
+    assert result["content_commit"] == plan["target"]["commit"]
+    assert result["verified"] and result["baseline_recorded"]
+    assert result["commit_count"] == len(hub.commits) == 1
+    assert [a["path"] for a in hub.commits[0]["actions"]] == [STATE, MANIFEST]
+    assert not source_reads(hub) and not result["lock"]
+    assert inspect_target(ms, plan)["baseline_recorded"]
+
+
+def test_lock_before_first_put_contains_no_unpublished_hashes(peer):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.hf[SOURCE_SHA] = {"a.txt": b"early", "b.txt": b"x" * 65537}
+    plan = plan_from_sites(hf, ms)
+
+    def stop(req):
+        if req.method == "PUT":
+            assert set(hub.files()) == {LOCK}
+            marker = json.loads(hub.files()[LOCK])
+            assert marker["completed"] == 0 and "git_sha256" not in marker
+            raise KeyboardInterrupt
+
+    hub.fail = stop
+    with pytest.raises(KeyboardInterrupt):
+        Executor(hf, ms, plan).run()
+    assert len(hub.commits) == 1 and source_reads(hub) == ["a.txt", "b.txt"]
+    hub.fail = None
+    assert inspect_target(ms, plan)["lock"]["matches_plan"]
+    hub.requests.clear()
+    result = Executor(hf, ms, plan).run(resume=True)
+    assert result["commit_count"] == 3 and result["verified"]
+    assert source_reads(hub) == ["a.txt", "b.txt"]
+
+
+@pytest.mark.parametrize("during", ["read", "verify"])
+def test_small_batch_stops_if_head_changes(peer, monkeypatch, during):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    plan = plan_from_sites(hf, ms, allow=["LICENSE"])
+    runner = Executor(hf, ms, plan)
+    read, verify = hf.read, runner._verify
+
+    def change_during_read(*args):
+        yield from read(*args)
+        hub.update({"other": b"concurrent"})
+
+    def change_during_verify():
+        report = verify()
+        hub.update({"other": b"concurrent"})
+        return report
+
+    if during == "read":
+        monkeypatch.setattr(hf, "read", change_during_read)
+    else:
+        monkeypatch.setattr(runner, "_verify", change_during_verify)
+    with pytest.raises(ValueError, match="分支头.*other"):
+        runner.run()
+    assert len(hub.commits) == (0 if during == "read" else 1)
+    assert STATE not in hub.files() and hub.files()["other"] == b"concurrent"
 
 
 def test_checkpoint_carries_only_published_git_digests_across_clients(peer):

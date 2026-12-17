@@ -12,7 +12,7 @@ from ms_io.sync.model import LOCK
 from ms_io.sync.ms import ModelScope
 from ms_io.sync.snapshot import inspect_target, plan_from_sites
 
-from .hub import TARGET
+from .hub import SOURCE_SHA, TARGET
 
 
 def packet(line):
@@ -227,12 +227,40 @@ def test_delayed_branch_head_only_polls_metadata(peer, monkeypatch):
     result = Executor(hf, ms, plan).run()
     assert result["verified"] and result["commit_polls"] == 24
     assert result["commit_stale_polls"] == len(clock.pauses) == 21
-    assert len(reads) == 5 and max(clock.pauses) == 4
+    assert len(reads) == len(set(reads)) == 4 and max(clock.pauses) == 4
     assert clock.pauses == [0.5, 1, 2, 4, 4, 4, 4] * 3
     assert result["commit_sleep_seconds"] == 3 * 19.5
     assert result["commit_head_seconds"] == 24 * 0.125
     assert result["commit_reconcile_seconds"] == 3 * 0.25
     assert result["commit_wait_seconds"] == 62.25
+    assert result["commit_count"] == 3
+    assert result["preflight_seconds"] == 0.375
+    assert result["commit_guard_seconds"] == 3 * 0.125
+    assert result["verify_seconds"] == 0
+    assert result["final_check_seconds"] == 0.125
+
+
+def test_real_put_fallback_does_not_charge_lock_time_to_preparation(peer, monkeypatch):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.hf[SOURCE_SHA] = {"vocab.json": b"v" * 65537}
+    plan = plan_from_sites(hf, ms)
+    clock = Clock()
+
+    def delay(req):
+        if "/commit/" in req.url.path:
+            clock.now += 2
+        if req.method == "PUT":
+            assert LOCK in hub.files()
+            clock.now += 1
+
+    hub.fail = delay
+    monkeypatch.setattr("ms_io.sync.execute.time", clock)
+    monkeypatch.setattr("ms_io.sync.transfer.time", clock)
+    result = Executor(hf, ms, plan).run()
+    assert result["commit_count"] == 3
+    assert result["commit_seconds"] == 6 and result["seconds"] == 7
+    assert result["prepare_seconds"] == result["put_window_seconds"] == 1
 
 
 def test_stale_tip_timeout_includes_backoff_without_resubmitting(peer, monkeypatch):

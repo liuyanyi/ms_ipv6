@@ -228,6 +228,33 @@ def test_cli_rejects_mixed_modes_and_wrong_plan_types_before_io(
     assert not folder.exists() and not hub.requests
 
 
+def test_cli_interrupted_small_read_restarts_without_resume(
+    peer, tmp_path, cli, capsys
+):
+    hub, _ = peer
+    path = str(tmp_path / "small.json")
+    cli("sync", "plan", SOURCE, TARGET, "--allow-pattern", "LICENSE", "-o", path)
+
+    def stop(request):
+        if "/resolve/" in request.url.path:
+            raise KeyboardInterrupt
+
+    hub.fail = stop
+    with pytest.raises(SystemExit) as stopped:
+        cli("sync", path)
+    assert stopped.value.code == 130
+    partial = json.loads(
+        next(s for s in capsys.readouterr().err.splitlines() if s.startswith("{"))
+    )
+    assert partial["incomplete"] and partial["transfer_reserved_bytes"] == 6
+    assert partial["commit_count"] == 0 and not hub.commits
+    hub.fail = None
+    status = json.loads(cli("sync", "status", path, exit_code=2))
+    assert status["lock"] is None and not status["target_moved"]
+    result = json.loads(cli("sync", path))
+    assert result["verified"] and result["commit_count"] == 2
+
+
 def test_cli_keyboard_interrupt_reports_unconfirmed_bytes(peer, tmp_path, cli, capsys):
     hub, client = peer
     hf, ms = hub.connect(client)
