@@ -28,6 +28,8 @@ ms-io sync gb202.json --workers 1
 ms-io sync status gb202.json
 ```
 
+中国站通过 [Git Smart HTTP](https://git-scm.com/docs/gitprotocol-http) 读取分支引用。无需安装 Git、配置额外凭据或更改命令。网络代理需要放行同站点的 `.git/info/refs` GET。配置了 `MODELSCOPE_API_TOKEN` 时，仅向本站点发送带该令牌的 OAuth2 Basic 请求头，引用查询不携带 Cookie、不跟随跳转。其他端点沿用 REST 分支列表。发布耗时的分项说明见[核验与报告](sync.md#核验与报告)。
+
 示例中的仓库名为占位符。同步必须显式给出两个 URI，顺序决定方向。
 
 | 来源 | 目标 | 范围 |

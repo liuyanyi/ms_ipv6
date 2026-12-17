@@ -20,6 +20,8 @@
 
 2026-12-17 的 `43de5f1` 将下载和同步拆成两条执行路径，`c2a906d` 引入同步计划 v2，`f549c88` 补充元数据规划、普通文件上传和恢复回归。`download test` 检查 DNS，`sync status` 统一核对目标文件、锁和基线。`show` 仍是共用入口。下载计划保持 v1。旧同步计划和旧锁仍可按原动作恢复。新版锁可携带随内容提交的普通文件摘要，请用当前版本接管新版任务。命令示例见 [README](../README.md)。
 
+`e1d53f8` 将 MS 中国站的分支查询切换到 [Git 引用读取](../src/ms_io/sync/git_refs.py)，`23da3bc` 调整轮询和计时，复用上个快照中内容一致的状态和清单。CLI 参数和计划格式不变。中国站需要能访问同站的 `.git/info/refs`，无需安装 Git。其他站点仍使用 REST 分支列表。
+
 | 任务 | 规划 | 执行 |
 |---|---|---|
 | 下载 | `ms-io download plan ms://owner/repo -o model__example.json` | `ms-io download model__example.json --local-dir ./models` |
@@ -69,13 +71,15 @@ uv run --no-sync mypy src
 uv run --no-sync pytest -q -k "not test_ipv6_connection"
 ```
 
-2026-12-17，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 140 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Windows Python 3.12 另通过公网 IPv6 用例。Ruff 检查、格式和 mypy 全包检查通过。
+2026-12-17，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 160 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Windows Python 3.12 另通过公网 IPv6 用例。Ruff 检查、格式和 mypy 全包检查通过。
 
 从隔离的源码副本离线构建 wheel 与源码包，均通过 `twine check --strict`。解包后的 wheel 可运行 8 个 CLI 帮助入口和 S0 探针帮助。已核对源码包中包含新增测试和交接文档，两个包均未包含环境文件或私有回执。
 
 [v2 真实仓验证](s0.md#v2-元数据规划与普通文件重传)覆盖公开 Qwen 仓的只读规划及状态查询，另在第二个私有测试仓的独立分支完成恢复、重新规划和两次成功重放。重新规划后配置再次上传 549 字节，权重跳过且没有发起 LFS 协商。测试分支保留在 `7db7870ff287`，无锁，主分支未变。
 
 [HF 普通文件转 MS LFS](s0.md#hf-普通文件转-ms-lfs-的真实-put)首次同步 tokenizer.json，真实 PUT 一次，HTTP 200。请求体与 HF Git 对象、MS API 摘要、批次锁、成功清单和 131 字节 LFS 指针均核对通过。[第二份计划实测](s0.md#同一普通文件重新规划后的复用)从 HF 重读 214,715 字节，MS 确认已有对象后只提交引用，报告 `REFERENCE`，PUT 为 0。测试分支停在 `e517f1db42cb`，无锁，原计划重放零传输。
+
+[分支可见性对照](s0.md#分支可见性与轮询耗时)使用另一个独立分支。两轮均更新同一份 tokenizer.json，等待与对账由旧版 96.89 秒降至新版 10.33 秒。三次提交均首次查询即确认分支头已更新。最终提交 `051db691ec60`，无锁，主分支未变。排查慢同步时先看 `commit_stale_polls` 和[各段耗时](sync.md#核验与报告)，保留固定提交对账和写入前检查。
 
 模拟服务检查了实际 HTTP 请求。新计划重传普通文件，同一成功计划重放只读。256 份普通文件在第 255 份提交后中断，换客户端恢复只读取最后 1 份。另测了同大小异内容、锁内缺失和错误摘要、普通文件暂存后重试、缺少平台摘要和旧计划恢复。状态查询只向 MS 发 GET，文件有差异时仍输出锁信息。
 
