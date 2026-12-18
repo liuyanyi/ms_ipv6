@@ -3,8 +3,10 @@
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Iterable
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -112,9 +114,30 @@ def _download_options(command: _CommandParser, common: argparse.ArgumentParser) 
         help="auto/system/aliyun/tencent/cloudflare/google/quad9 或自定义 DNS 地址，默认 auto",
     )
     command.add_argument("--overwrite", action="store_true", help="覆盖已存在文件")
-    command.add_argument(
-        "--no-skip-existing", action="store_true", help="不跳过已存在文件"
-    )
+
+
+def _transfer_budget(value: str) -> int:
+    """Parse binary units exactly. Never round a fractional byte up."""
+    if re.fullmatch(r"[0-9]+", value):
+        return int(value)
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([KkMmGg])", value)
+    if not match:
+        raise argparse.ArgumentTypeError(
+            "请输入非负整数字节数或带 K、M、G 的容量，例如 512K、64M、1.5G"
+        )
+    number, unit = match.groups()
+    scale = {"K": 1024, "M": 1024**2, "G": 1024**3}
+    return int(Fraction(number) * scale[unit.upper()])
+
+
+def _sync_filename(plan: dict) -> str:
+    """Keep separate plans available for review and recovery."""
+    source = plan["source"]["uri"].removeprefix("hf://").replace("/", "__")
+    target = plan["target"]["uri"].removeprefix("ms://").replace("/", "__")
+    name = f"sync__{source}__to__{target}__{plan['plan_id'][:12]}.json"
+    if len(name.encode("utf-8")) > 255:
+        return f"sync__{plan['plan_id']}.json"
+    return name
 
 
 def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> None:
@@ -125,7 +148,9 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     )
     plan.add_argument("source", help="hf://owner/repo")
     plan.add_argument("target", help="ms://owner/repo")
-    plan.add_argument("-o", "--output", required=True, help="输出同步计划 JSON")
+    plan.add_argument(
+        "-o", "--output", help="输出同步计划 JSON，默认按源仓、目标仓和计划 ID 命名"
+    )
     plan.add_argument("--revision", help="源分支、标签或完整提交")
     plan.add_argument("--target-revision", help="目标分支")
     plan.add_argument(
@@ -161,9 +186,9 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     command.add_argument("--workers", type=int, help="并行传输线程数，默认 1")
     command.add_argument(
         "--transfer-budget",
-        type=int,
-        metavar="BYTES",
-        help="本次源内容读取预算，含内联和重试。0 仅允许空文件或复用",
+        type=_transfer_budget,
+        metavar="SIZE",
+        help="本次源读取预算，含内联和重试。填字节数或 K/M/G（1024 进位，如 1.5G）。0 仍可写入",
     )
     locks = command.add_argument_group(
         "中断处理", "先用 ms-io sync status 核对锁，确认旧进程已停止。"
@@ -198,7 +223,9 @@ def create_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
         epilog="先用 ms-io download plan 或 ms-io sync plan 生成计划，再用对应命令执行。",
     )
-    parser.add_argument("--version", action="version", version=f"ms-io {__version__}")
+    parser.add_argument(
+        "--version", action="version", version=f"ms-io {__version__}", help="显示版本"
+    )
     parser.set_defaults(operation="run")
     commands = parser.add_subparsers(
         dest="command", required=True, parser_class=_CommandParser
@@ -222,7 +249,6 @@ def create_parser() -> argparse.ArgumentParser:
 
     show = commands.add_parser("show", help="离线审阅下载或同步计划")
     show.add_argument("plan_file")
-    commands.add_parser("version", help="显示 ms-io 版本")
     return parser
 
 
@@ -232,8 +258,6 @@ def _validate_options(
     workers = getattr(args, "workers", None)
     if getattr(args, "timeout", 1) < 1 or (workers is not None and workers < 1):
         parser.error("--workers 和 --timeout 必须为正整数")
-    if (getattr(args, "transfer_budget", 0) or 0) < 0:
-        parser.error("--transfer-budget 不得为负")
     if args.command == "sync" and args.operation == "run":
         if args.run_id is not None and not (args.resume or args.abort):
             parser.error("--run-id 只能与 --resume 或 --abort 一起使用")
@@ -260,11 +284,15 @@ def _sync(args: argparse.Namespace) -> None:
                 allow_batches=args.allow_batches,
                 allow_lfs_attributes=args.allow_lfs_attributes,
             )
-            Path(args.output).write_text(
+            output = Path(
+                args.output if args.output is not None else _sync_filename(result)
+            )
+            output.write_text(
                 json.dumps(result, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
             sync_plan.show(result)
+            print("同步计划已保存", output)
             return
 
         plan = sync_plan.validate_plan(read_plan(args.plan_file))
@@ -330,7 +358,6 @@ def _download(args: argparse.Namespace) -> None:
                 local_dir=args.local_dir,
                 workers=args.workers,
                 overwrite=args.overwrite,
-                skip_existing=not args.no_skip_existing,
                 timeout=args.timeout,
                 allow_raw_direct=args.allow_raw_direct,
                 raw_dns=args.raw_dns or "auto",
@@ -362,9 +389,7 @@ def main() -> None:
         verbose=getattr(args, "verbose", False),
         use_tqdm=args.command == "download" and args.operation == "run",
     )
-    if args.command == "version":
-        logger.info(f"ms-io {__version__}")
-    elif args.command == "download":
+    if args.command == "download":
         _download(args)
     else:
         try:

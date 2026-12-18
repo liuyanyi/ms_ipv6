@@ -5,8 +5,28 @@ import sys
 import pytest
 from modelscope_hub import NetworkError
 
+from ms_io import __version__
 from ms_io.cli import create_parser, main
 from ms_io.download.downloader import ModelScopeDownloader
+
+
+def test_version_flag_is_the_only_version_command(capsys):
+    parser = create_parser()
+    with pytest.raises(SystemExit) as done:
+        parser.parse_args(["--version"])
+    assert done.value.code == 0
+    assert capsys.readouterr().out.strip() == f"ms-io {__version__}"
+    with pytest.raises(SystemExit, match="2"):
+        parser.parse_args(["version"])
+
+
+def test_overwrite_is_the_only_download_replacement_flag():
+    parser = create_parser()
+    args = ["download", "plan.json", "--local-dir", "."]
+    assert not parser.parse_args(args).overwrite
+    assert parser.parse_args([*args, "--overwrite"]).overwrite
+    with pytest.raises(SystemExit, match="2"):
+        parser.parse_args([*args, "--no-skip-existing"])
 
 
 def test_plan_parser_explicit_type():

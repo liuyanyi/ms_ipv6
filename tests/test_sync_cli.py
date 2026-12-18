@@ -6,7 +6,7 @@ import sys
 import httpx
 import pytest
 
-from ms_io.cli import main
+from ms_io.cli import _sync_filename, create_parser, main
 from ms_io.plans import read_plan
 from ms_io.sync.model import LOCK
 from ms_io.sync.snapshot import plan_from_sites
@@ -35,6 +35,70 @@ def cli(peer, monkeypatch, capsys):
         return capsys.readouterr().out
 
     return invoke
+
+
+def test_sync_default_output_separates_plans_and_reports_filename(
+    peer, tmp_path, cli, monkeypatch
+):
+    hub, _ = peer
+    monkeypatch.chdir(tmp_path)
+    output = cli("sync", "plan", SOURCE, TARGET)
+    (path,) = tmp_path.glob("sync__*.json")
+    plan = read_plan(str(path))
+    assert (
+        path.name == f"sync__test__model__to__test__copy__{plan['plan_id'][:12]}.json"
+    )
+    assert path.name in output
+    assert plan["plan_id"] in cli("show", path.name)
+    cli("sync", "plan", SOURCE, TARGET, "--allow-pattern", "LICENSE")
+    assert len(list(tmp_path.glob("sync__*.json"))) == 2
+    assert read_plan(str(path)) == plan
+    assert all(req.method == "GET" for req in hub.requests)
+    # A long repository name must still produce a single usable component.
+    plan["source"]["uri"] = "hf://owner/" + "模" * 90
+    assert _sync_filename(plan) == f"sync__{plan['plan_id']}.json"
+
+
+@pytest.mark.parametrize(
+    ("text", "size"),
+    [
+        ("0", 0),
+        ("4097", 4097),
+        ("2K", 2048),
+        ("0.1k", 102),
+        ("128M", 128 * 1024**2),
+        ("0.5m", 512 * 1024),
+        ("1.5G", 1536 * 1024**2),
+        ("1.999999999999999999g", 2 * 1024**3 - 1),
+    ],
+)
+def test_budget_parses_exact_binary_units(text, size):
+    args = create_parser().parse_args(["sync", "plan.json", "--transfer-budget", text])
+    assert args.transfer_budget == size
+
+
+@pytest.mark.parametrize("text", ["-1K", "K", "1.5", "1e3", "1..5M", "4T", "NaN"])
+def test_invalid_transfer_budget_stops_before_network(peer, cli, text):
+    hub, _ = peer
+    cli("sync", "plan.json", f"--transfer-budget={text}", exit_code=2)
+    assert not hub.requests
+
+
+def test_budget_applies_to_the_whole_file_before_source_read(
+    peer, cli, tmp_path, capsys
+):
+    hub, _ = peer
+    hub.hf[hub.ref] = {"config.json": b"x" * 1025}
+    path = str(tmp_path / "budget.json")
+    cli("sync", "plan", SOURCE, TARGET, "-o", path)
+    with pytest.raises(SystemExit, match="1"):
+        cli("sync", path, "--transfer-budget", "1K")
+    assert "1024" in capsys.readouterr().err
+    assert not hub.commits and not any(
+        "/resolve/" in req.url.path for req in hub.requests
+    )
+    report = json.loads(cli("sync", path, "--transfer-budget", "1.5K"))
+    assert report["verified"] and report["transfer_reserved_bytes"] == 1025
 
 
 def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, cli, capsys):
@@ -78,7 +142,7 @@ def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, cli, capsys):
             "--run-id",
             owner,
             "--transfer-budget",
-            "6",
+            "1K",
         )
     )
     assert result["verified"] and result["transfer_reserved_bytes"] == 6
