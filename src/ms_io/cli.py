@@ -15,6 +15,7 @@ from loguru import logger
 from modelscope_hub import HubError
 
 from . import __version__
+from .console import show_preview
 from .download.downloader import ModelScopeDownloader
 from .download.plan import repository_id, show_plan
 from .plans import read_plan
@@ -23,6 +24,7 @@ from .sync.execute import Executor, check_sites
 from .sync.hf import HuggingFace
 from .sync.model import repo_id
 from .sync.ms import ModelScope
+from .sync.preview import preview
 from .sync.snapshot import TargetOptions, inspect_target, plan_from_hf
 from .utils import setup_logging
 
@@ -191,10 +193,16 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
         metavar="SIZE",
         help="本次源读取预算，含内联和重试。填字节数或 K/M/G（1024 进位，如 1.5G）。0 仍可写入",
     )
-    locks = command.add_argument_group(
-        "中断处理", "先用 ms-io sync status 核对锁，确认旧进程已停止。"
+    modes = command.add_argument_group(
+        "执行模式",
+        "默认正式同步。中断后先用 ms-io sync status 核对锁，确认旧进程已停止。",
     )
-    mode = locks.add_mutually_exclusive_group()
+    mode = modes.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只读预演目标文件动作和 HF 读取量，不建仓、不写锁、不读取模型正文。-v 列出所有文件",
+    )
     mode.add_argument(
         "--resume", action="store_true", help="接管本计划的锁并按文件恢复"
     )
@@ -203,7 +211,7 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
         action="store_true",
         help="终止本计划并移除锁，保留已提交文件和旧基线",
     )
-    locks.add_argument(
+    modes.add_argument(
         "--run-id",
         help="恢复或终止时可指定 sync status 中的 lock.run_id，持有者变化时停止",
     )
@@ -244,7 +252,7 @@ def create_parser() -> argparse.ArgumentParser:
         "sync",
         parents=[request],
         help="同步模型到 ModelScope，生成计划或核对目标文件",
-        description="使用 ms-io sync PLAN ms://owner/repo [选项]。先核对目标，再发布。"
+        description="使用 ms-io sync PLAN ms://owner/repo [选项]。加 --dry-run 只读预演。"
         "有锁时停止，使用 sync status 只读核对文件和锁。",
     )
     _sync_options(sync, request)
@@ -312,6 +320,21 @@ def _sync(args: argparse.Namespace) -> None:
             target = plan["target"]["uri"]
         ms = ModelScope(client, target)
         if args.operation == "run":
+            options = TargetOptions(
+                branch=args.target_revision,
+                overwrite=args.overwrite_path,
+                create_private=args.create_private,
+                license_id=args.license_id,
+                allow_batches=args.allow_batches,
+            )
+            if args.dry_run:
+                result = preview(
+                    ms, plan, options, transfer_budget=args.transfer_budget
+                )
+                show_preview(result, verbose=args.verbose)
+                if not result["ready"]:
+                    raise SystemExit(2)
+                return
             hf = HuggingFace(client, plan["source"]["uri"])
             executor = Executor(
                 hf,
@@ -319,13 +342,7 @@ def _sync(args: argparse.Namespace) -> None:
                 plan,
                 workers=args.workers or 1,
                 transfer_budget=args.transfer_budget,
-                options=TargetOptions(
-                    branch=args.target_revision,
-                    overwrite=args.overwrite_path,
-                    create_private=args.create_private,
-                    license_id=args.license_id,
-                    allow_batches=args.allow_batches,
-                ),
+                options=options,
             )
             try:
                 if args.abort:

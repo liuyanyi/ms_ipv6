@@ -8,7 +8,8 @@ from ms_io.sync.attributes import ATTRIBUTES
 from ms_io.sync.execute import Executor
 from ms_io.sync.model import LOCK, STATE
 from ms_io.sync.plan import validate_plan
-from ms_io.sync.snapshot import plan_from_sites
+from ms_io.sync.preview import preview
+from ms_io.sync.snapshot import TargetOptions, plan_from_hf, plan_from_sites
 
 from .hub import SOURCE_SHA
 
@@ -83,6 +84,25 @@ def test_single_append_checked_once_per_attempt_including_replay(peer, monkeypat
             assert reads[1] == result["content_commit"]
         else:
             assert reads == [plan["target"]["commit"], result["commit"]]
+
+
+def test_preview_never_reads_attributes_even_when_replay_would(peer, monkeypatch):
+    hf, ms, hub = attributes_peer(peer, monkeypatch)
+    plan = plan_from_hf(hf, ignore=[ATTRIBUTES])
+    for replay in (False, True):
+        hub.requests.clear()
+        result = preview(ms, plan, TargetOptions())
+        assert result["ready"] and result["replay"] == replay
+        assert result["summary"]["required_read_bytes"] == (0 if replay else 65537)
+        assert result["summary"]["pending_lfs_bytes"] == 0
+        assert all(
+            r.method == "GET"
+            and r.url.host == "ms.test"
+            and r.url.params.get("FilePath") != ATTRIBUTES
+            for r in hub.requests
+        )
+        if not replay:
+            assert Executor(hf, ms, plan).run()["completed"]
 
 
 def test_exact_append_takeover_and_success_replay(peer, monkeypatch):

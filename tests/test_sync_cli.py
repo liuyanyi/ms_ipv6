@@ -1,40 +1,15 @@
 """CLI review, recovery, status and interrupted-run reports."""
 
 import json
-import sys
 
-import httpx
 import pytest
 
-from ms_io.cli import _sync_filename, create_parser, main
+from ms_io.cli import _sync_filename, create_parser
 from ms_io.plans import read_plan
 from ms_io.sync.model import LOCK, STATE
 from ms_io.sync.snapshot import plan_from_sites
 
 from .hub import SOURCE, SOURCE_SHA, TARGET
-
-client_factory = httpx.Client
-
-
-@pytest.fixture
-def cli(peer, monkeypatch, capsys):
-    """Route every CLI invocation through a fresh connection to the same peer."""
-    hub, _ = peer
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kw: client_factory(transport=httpx.MockTransport(hub))
-    )
-
-    def invoke(*args, exit_code=0):
-        monkeypatch.setattr(sys, "argv", ["ms-io", *args])
-        if exit_code:
-            with pytest.raises(SystemExit) as stopped:
-                main()
-            assert stopped.value.code == exit_code
-        else:
-            main()
-        return capsys.readouterr().out
-
-    return invoke
 
 
 def test_cli_private_creation_uses_only_reviewed_source_license(peer, tmp_path, cli):

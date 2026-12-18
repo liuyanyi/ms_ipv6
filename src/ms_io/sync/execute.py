@@ -65,23 +65,11 @@ class Executor:
         """Only the remote checkpoint survives a previous run, including cancellation."""
         if not self.ms.headers:
             raise ValueError("同步写入需要 MODELSCOPE_API_TOKEN")
-        if self.original["schema_version"] == SCHEMA_VERSION:
-            if recovery and self.options != TargetOptions(branch=self.options.branch):
-                raise ValueError("恢复或终止时不能改动原同步策略")
-            self.plan, self.current = bind_target(
-                self.ms, self.original, self.options, recovery=recovery
-            )
-        else:
-            self.plan = self.original
-            target = self.plan["target"]
-            self.current = observe(
-                self.ms,
-                target["branch"],
-                allow_missing=target["commit"] is None,
-                require_private=self.plan["policy"]["create_private"] and not recovery,
-            )
-            if self.current.head.visibility != target["visibility"]:
-                raise ValueError("目标可见性与计划不同")
+        if recovery and self.options != TargetOptions(branch=self.options.branch):
+            raise ValueError("恢复或终止时不能改动原同步策略")
+        self.plan, self.current = bind_target(
+            self.ms, self.original, self.options, recovery=recovery
+        )
         self._configure_transfer()
         self.run_id = secrets.token_hex(16)
         self.completed = 0
@@ -424,11 +412,7 @@ class Executor:
         elif snap.head.commit is None:
             self._create_private()
         else:
-            previous = (
-                snap.control.recorded_digests(self.plan)
-                if STATE in snap.tree and snap.tree[STATE].last_change == snap.commit
-                else None
-            )
+            previous = snap.replay_digests(self.plan)
             if previous is not None:
                 self.transfer.git_sha256.update(previous)
                 self.completed = self.batches

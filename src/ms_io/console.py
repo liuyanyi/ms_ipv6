@@ -1,0 +1,99 @@
+"""Human-readable CLI output. Keep redirected reports machine-readable."""
+
+import json
+
+from rich import box
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+
+def console(*, stderr: bool = False) -> Console:
+    """Treat repository names, paths, and command arguments as literal text."""
+    return Console(stderr=stderr, highlight=False, markup=False, emoji=False)
+
+
+def _size(size: int) -> str:
+    for power, unit in ((4, "TiB"), (3, "GiB"), (2, "MiB"), (1, "KiB")):
+        if size >= 1024**power:
+            return f"{size / 1024**power:.2f} {unit}"
+    return f"{size} B"
+
+
+def _actions(out: Console, files: list[dict]) -> None:
+    styles = {
+        "CREATE": "green",
+        "UPDATE": "cyan",
+        "SKIP": "dim",
+        "BLOCKED": "bold red",
+        "CONFLICT": "bold red",
+        "EXTRA": "yellow",
+    }
+    table = Table(box=box.SIMPLE, padding=(0, 1), pad_edge=False)
+    table.add_column("动作", no_wrap=True)
+    table.add_column("传输", no_wrap=True)
+    table.add_column("大小", justify="right", no_wrap=True)
+    table.add_column("路径与原因", overflow="fold")
+    for row in files:
+        action = Text(row["publish"], style=styles[row["publish"]])
+        transfer = row["transfer"] or "-"
+        size = _size(row["size"])
+        if out.width < 64:
+            out.print(action, transfer, size)
+            out.print(row["path"])
+            out.print(row["reason"], style="dim")
+        else:
+            path = Text(row["path"])
+            path.append("  " + row["reason"], style="dim")
+            table.add_row(action, transfer, size, path)
+    if table.row_count:
+        out.print(table)
+
+
+def show_preview(result: dict, *, verbose: bool) -> None:
+    """Display a decision summary at a terminal, or the full JSON on a pipe."""
+    out = console()
+    if not out.is_terminal:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    source, target = result["source"], result["target"]
+    summary, baseline = result["summary"], result["baseline"]
+    out.print("只读预演 · 未写入目标，未读取模型正文", style="bold cyan")
+    out.print("HF", source["uri"], source["commit"])
+    out.print("MS", target["uri"], target["branch"], target["visibility"])
+    if result["create_private"]:
+        out.print("待建私有仓 · 许可", result["license"])
+    else:
+        out.print("目标提交", target["commit"])
+    out.print("同源基线", baseline["source_commit"] if baseline else "无")
+    out.print(
+        f"CREATE {summary['create']}   UPDATE {summary['update']}   SKIP {summary['skip']}   "
+        f"内容提交 {summary['batches']} 批"
+    )
+    out.print(
+        f"CONFLICT {summary['conflicts']}   BLOCKED {summary['blocked']}   "
+        f"EXTRA {summary['extra']}   执行时核对 {summary['require_match']}"
+    )
+    out.print(
+        f"HF 首轮必读 {_size(summary['required_read_bytes'])}   "
+        f"LFS 待协商 {_size(summary['pending_lfs_bytes'])}   "
+        f"读取上限 {_size(summary['read_upper_bytes'])}（不含重试）"
+    )
+    if result["transfer_budget"] is not None:
+        out.print("读取预算", _size(result["transfer_budget"]), "（含重试）")
+    files = result["files"]
+    if not verbose and len(files) > 12:
+        files = [
+            r
+            for r in files
+            if r["publish"] in ("CONFLICT", "BLOCKED", "EXTRA")
+            or r.get("require_match")
+        ]
+        out.print("仅列出需核对的路径。加 -v 查看全部文件。", style="dim")
+    _actions(out, files)
+    for warning in result["warnings"]:
+        out.print(warning, style="yellow")
+    for issue in result["issues"]:
+        out.print(issue, style="bold red")
+    if result["ready"]:
+        out.print("元数据检查通过。执行时会重新检查目标。", style="green")

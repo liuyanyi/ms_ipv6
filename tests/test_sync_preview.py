@@ -1,0 +1,261 @@
+"""Target-aware estimates without any write, model body or LFS negotiation."""
+
+import io
+import json
+
+import httpx
+import pytest
+from rich.console import Console
+
+from ms_io import console
+from ms_io.plans import read_plan
+from ms_io.sync.model import TOOLS
+from ms_io.sync.snapshot import plan_from_sites
+
+from .hub import SOURCE, SOURCE_SHA, TARGET
+
+
+def assert_metadata_only(hub):
+    assert hub.requests
+    for request in hub.requests:
+        assert request.method == "GET" and request.url.host == "ms.test"
+        if request.url.path.endswith("/repo"):
+            assert request.url.params["FilePath"] in TOOLS
+        assert "/lfs/" not in request.url.path
+
+
+@pytest.fixture
+def planned(peer, tmp_path, cli):
+    hub, _ = peer
+    path = str(tmp_path / "model.json")
+    cli("sync", "plan", SOURCE, "-o", path)
+    hub.requests.clear()
+    return path
+
+
+def test_preview_costs_deduplicate_lfs_without_a_source_client(
+    peer, cli, planned, monkeypatch
+):
+    hub, _ = peer
+    before = read_plan(planned)
+    monkeypatch.setenv("HF_ENDPOINT", "invalid")
+    monkeypatch.delenv("HF_TOKEN")
+    args = ("sync", planned, TARGET, "--dry-run", "--transfer-budget")
+    low = json.loads(cli(*args, "0", exit_code=2))
+    assert low["dry_run"] and not low["ready"] and low["issues"]
+    assert low["summary"] == {
+        "create": 4,
+        "update": 0,
+        "skip": 0,
+        "conflicts": 0,
+        "blocked": 0,
+        "extra": 0,
+        "require_match": 0,
+        "batches": 1,
+        "required_read_bytes": 6,
+        "pending_lfs_bytes": 3,
+        "read_upper_bytes": 9,
+    }
+    uncertain = json.loads(cli(*args, "6"))
+    assert uncertain["ready"] and uncertain["warnings"]
+    assert not json.loads(cli(*args, "1K"))["warnings"]
+    assert uncertain["target"]["commit"] == hub.head and uncertain["baseline"] is None
+    assert {r["path"]: r["transfer"] for r in uncertain["files"]} == {
+        "a.bin": "UNKNOWN",
+        "same.bin": "REUSE",
+        "empty.txt": "INLINE",
+        "LICENSE": "INLINE",
+    }
+    assert_metadata_only(hub)
+    assert not hub.commits and not hub.blobs and read_plan(planned) == before
+
+
+def test_preview_filters_unresolved_costs_and_identifies_guarded_adoption(
+    peer, cli, planned
+):
+    hub, _ = peer
+    hub.update(
+        {
+            "LICENSE": b"123456",
+            "a.bin": b"bad",
+            "same.bin": b"abc",
+            "empty.txt": b"?",
+            "local file": b"untouched",
+        }
+    )
+    hub.no_digest.add("empty.txt")
+    args = ("sync", planned, TARGET, "--dry-run")
+    result = json.loads(cli(*args, exit_code=2))
+    rows = {r["path"]: r for r in result["files"]}
+    assert {p: r["publish"] for p, r in rows.items()} == {
+        "LICENSE": "UPDATE",
+        "a.bin": "CONFLICT",
+        "same.bin": "SKIP",
+        "empty.txt": "BLOCKED",
+        "local file": "EXTRA",
+    }
+    assert rows["LICENSE"]["require_match"] and result["summary"]["require_match"] == 1
+    assert result["summary"]["pending_lfs_bytes"] == 0
+    assert result["summary"]["read_upper_bytes"] == 6
+    assert rows["a.bin"]["transfer"] is None and rows["empty.txt"]["transfer"] is None
+    accepted = json.loads(cli(*args, "--overwrite-path", "a.bin", exit_code=2))
+    assert accepted["summary"]["conflicts"] == 0
+    assert accepted["summary"]["pending_lfs_bytes"] == 3
+    assert accepted["summary"]["blocked"] == accepted["summary"]["extra"] == 1
+    cli(*args, "--overwrite-path", "empty.txt", exit_code=1)
+    assert_metadata_only(hub)
+
+
+def test_preview_after_success_distinguishes_replay_and_replan(
+    peer, cli, planned, tmp_path
+):
+    hub, _ = peer
+    synced = json.loads(cli("sync", planned, TARGET))
+    fresh = str(tmp_path / "fresh.json")
+    cli("sync", "plan", SOURCE, "-o", fresh)
+    hub.requests.clear()
+    replay = json.loads(
+        cli("sync", planned, TARGET, "--dry-run", "--transfer-budget", "0")
+    )
+    assert replay["replay"] and replay["summary"]["skip"] == 4
+    assert replay["summary"]["read_upper_bytes"] == replay["summary"]["batches"] == 0
+    assert replay["target"]["commit"] == synced["commit"] and replay["ready"]
+    new = json.loads(cli("sync", fresh, TARGET, "--dry-run"))
+    assert not new["replay"] and new["baseline"] == {
+        "plan_id": synced["plan_id"],
+        "source_commit": SOURCE_SHA,
+    }
+    assert new["summary"]["skip"] == new["summary"]["update"] == 2
+    assert (
+        new["summary"]["required_read_bytes"] == new["summary"]["read_upper_bytes"] == 6
+    )
+    assert new["summary"]["require_match"] == 0
+    assert_metadata_only(hub)
+
+
+def test_preview_private_creation_and_guard_never_create_or_negotiate(
+    peer, cli, planned
+):
+    hub, _ = peer
+    args = ("sync", planned, TARGET, "--dry-run")
+    hub.exists = False
+    cli(*args, exit_code=1)
+    cli(*args, "--create-private", exit_code=1)
+    creating = json.loads(cli(*args, "--create-private", "--license", "Apache-2.0"))
+    assert creating["create_private"] and creating["license"] == "Apache-2.0"
+    assert creating["target"]["commit"] is None and creating["warnings"]
+    assert not hub.exists
+    hub.exists = True
+    hub.visibility = 5
+    cli(*args, "--create-private", exit_code=1)
+    assert json.loads(cli(*args))["target"]["visibility"] == "public"
+    hub.unauthorized = True
+    cli(*args, "--create-private", "--license", "Apache-2.0", exit_code=1)
+    assert_metadata_only(hub)
+
+
+def test_preview_legacy_keeps_bound_policy_and_start(peer, cli, tmp_path):
+    hub, client = peer
+    path = tmp_path / "legacy.json"
+    bound = plan_from_sites(*hub.connect(client), allow=["LICENSE"])
+    path.write_text(json.dumps(bound), encoding="utf8")
+    hub.requests.clear()
+    args = ("sync", str(path), "--dry-run")
+    cli(*args, "--allow-batches", exit_code=1)
+    assert not hub.requests
+    assert json.loads(cli(*args))["summary"]["required_read_bytes"] == 6
+    hub.update({"LICENSE": b"other"})
+    cli(*args, exit_code=1)
+    assert_metadata_only(hub)
+
+
+def test_preview_multiple_batches_shows_cost_without_granting_consent(
+    peer, cli, planned, monkeypatch
+):
+    hub, _ = peer
+    monkeypatch.setattr("ms_io.sync.plan.MAX_ACTIONS", 3)
+    args = ("sync", planned, TARGET)
+    result = json.loads(cli(*args, "--dry-run", exit_code=2))
+    assert result["needs_allow_batches"] and result["summary"]["batches"] == 2
+    assert result["summary"]["read_upper_bytes"] == 9 and not result["ready"]
+    assert json.loads(cli(*args, "--dry-run", "--allow-batches"))["ready"]
+    cli(*args, exit_code=1)
+    assert_metadata_only(hub)
+
+
+def test_preview_rejects_moving_head_and_lock_without_takeover(peer, cli, planned):
+    hub, _ = peer
+    args = ("sync", planned, TARGET)
+
+    def move(request):
+        if request.url.path.endswith("/repo/files"):
+            hub.update({"outside": b"changed"})
+
+    hub.fail = move
+    changed = cli(*args, "--dry-run", capture=True, exit_code=1)
+    assert "已变化" in changed.err and not changed.out
+    assert_metadata_only(hub)
+    hub.fail = None
+    cli(*args, "--transfer-budget", "0", exit_code=1)
+    hub.requests.clear()
+    locked = cli(*args, "--dry-run", capture=True, exit_code=1)
+    assert "锁定" in locked.err and not locked.out
+    assert_metadata_only(hub)
+
+
+def test_preview_no_credentials_needed_for_public_metadata(
+    peer, cli, planned, monkeypatch
+):
+    hub, _ = peer
+    monkeypatch.delenv("MODELSCOPE_API_TOKEN")
+
+    def anonymous(request):
+        assert not {"cookie", "authorization"}.intersection(request.headers)
+        if request.url.path.endswith("/revisions"):
+            data = {
+                "RevisionMap": {"Branches": [{"Revision": "staging", "Sha": hub.head}]}
+            }
+        elif request.url.path.endswith("/repo/files"):
+            data = {"Files": [], "LatestCommitter": {"ShortId": hub.head[:8]}}
+        else:
+            data = {"Visibility": 5, "Revision": "master"}
+        return httpx.Response(200, json={"Success": True, "Code": 200, "Data": data})
+
+    hub.fail = anonymous
+    result = json.loads(
+        cli("sync", planned, TARGET, "--target-revision", "staging", "--dry-run")
+    )
+    assert result["target"]["branch"] == "staging" and result["warnings"]
+    assert_metadata_only(hub)
+
+
+@pytest.mark.parametrize("width", [44, 88, 128])
+def test_rich_preview_shows_literal_paths_and_expands_on_request(
+    peer, cli, planned, monkeypatch, width
+):
+    hub, _ = peer
+    hub.update({f"[red]本地 {n}[/red]": b"!" for n in range(12)})
+    report = json.loads(cli("sync", planned, TARGET, "--dry-run", exit_code=2))
+    buf = io.StringIO()
+    out = Console(
+        file=buf,
+        width=width,
+        force_terminal=True,
+        color_system=None,
+        highlight=False,
+        markup=False,
+    )
+    monkeypatch.setattr(console, "console", lambda: out)
+    console.show_preview(report, verbose=False)
+    content = buf.getvalue()
+    assert "只读预演" in content and "[red]本地 1[/red]" in content
+    assert "EXTRA 12" in content and "LICENSE" not in content
+    console.show_preview(report, verbose=True)
+    assert "LICENSE" in buf.getvalue() and "UNKNOWN" in buf.getvalue()
+
+
+@pytest.mark.parametrize("other", ["--resume", "--abort", "--run-id=1234"])
+def test_preview_rejects_recovery_options_before_io(peer, cli, planned, other):
+    hub, _ = peer
+    cli("sync", planned, TARGET, "--dry-run", other, exit_code=2)
+    assert not hub.requests

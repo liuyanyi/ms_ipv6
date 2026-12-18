@@ -1,12 +1,18 @@
 """Read-only planning and file comparison against a pinned target snapshot."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..plans import selected
 from .hf import HuggingFace
 from .model import LOCK, STATE, TOOLS, File, Head, Tree, hex_id, revision
 from .ms import ModelScope
-from .plan import CREATION_LICENSES, SCHEMA_VERSION, make_plan, make_source_plan
+from .plan import (
+    CREATION_LICENSES,
+    SCHEMA_VERSION,
+    BatchConsentRequired,
+    make_plan,
+    make_source_plan,
+)
 from .state import Control, git_digest_paths, read_control, source_file, user_files
 
 
@@ -22,6 +28,16 @@ class Snapshot:
     def commit(self) -> str:
         """A required commit for existing targets."""
         return hex_id(self.head.commit, 40)
+
+    def replay_digests(self, plan: dict) -> dict[str, str] | None:
+        """Only an unchanged success at the branch tip suppresses all transfers."""
+        if (
+            self.control.lock
+            or STATE not in self.tree
+            or self.tree[STATE].last_change != self.commit
+        ):
+            return None
+        return self.control.recorded_digests(plan)
 
     def matches_lock(self, plan: dict) -> bool:
         """Accept the same checkpoint for status, resume and abort."""
@@ -180,9 +196,29 @@ def _restore(ms: ModelScope, plan: dict, snap: Snapshot) -> dict | None:
 
 
 def bind_target(
-    ms: ModelScope, plan: dict, options: TargetOptions, *, recovery: bool
+    ms: ModelScope,
+    plan: dict,
+    options: TargetOptions,
+    *,
+    recovery: bool,
+    preview: bool = False,
 ) -> tuple[dict, Snapshot]:
     """Pin MS once per invocation, before creation, transfers or lock acquisition."""
+    if "target" in plan:
+        if options != TargetOptions():
+            raise ValueError("旧同步计划已固定目标和策略，不接受执行时修改")
+        target = plan["target"]
+        if (ms.uri, ms.site) != (target["uri"], target["site"]):
+            raise ValueError("执行站点或仓库与计划不符，请重新规划")
+        snap = observe(
+            ms,
+            target["branch"],
+            allow_missing=target["commit"] is None,
+            require_private=plan["policy"]["create_private"] and not recovery,
+        )
+        if snap.head.visibility != target["visibility"]:
+            raise ValueError("目标可见性与计划不同")
+        return plan, snap
     snap = observe(
         ms, options.branch, allow_missing=True, require_private=options.create_private
     )
@@ -210,7 +246,14 @@ def bind_target(
         if restored is None:
             raise ValueError("目标分支或可见性与成功记录不符")
         return restored, snap
-    return bind_snapshot(ms, plan, snap, options), snap
+    try:
+        return bind_snapshot(ms, plan, snap, options), snap
+    except BatchConsentRequired:
+        if not preview:
+            raise
+        # Only a read-only projection may show the hypothetical split before
+        # consent. Use the same snapshot and never persist this binding.
+        return bind_snapshot(ms, plan, snap, replace(options, allow_batches=True)), snap
 
 
 def plan_from_sites(

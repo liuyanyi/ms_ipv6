@@ -34,6 +34,10 @@ CREATION_LICENSES = {
 }
 
 
+class BatchConsentRequired(ValueError):
+    """A single visible content commit cannot accommodate the chosen scope."""
+
+
 def plan_id(plan: dict) -> str:
     """Hash every behavioral field in canonical path order."""
     excluded = {"summary", "plan_id"}
@@ -397,7 +401,7 @@ def _build(
         final_actions(plan, "0" * 40, pending), "ms-io verified " + plan["plan_id"]
     )
     if batch > 1 and policy["publication"] != "batched":
-        raise ValueError(
+        raise BatchConsentRequired(
             f"需要 {batch} 批内容提交，审阅中间版本风险后请使用 --allow-batches"
         )
     return plan
