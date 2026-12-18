@@ -16,9 +16,25 @@
 - [命令与计划](modelscope-io.md) 定义 URI、计划身份与执行边界。
 - [仓库同步与恢复](sync.md) 定义三方比较、传输、发布、锁和严格核验规则。
 
-## 本轮 CLI 易用性改动
+## 本轮分支支持与预演改动
 
-从 `3d03a0d` 继续，仍使用同步计划 v3，原锁、成功清单和旧版本计划格式保持兼容。按以下顺序可复查本轮实现。
+从 `aa99ba2` 继续。源同步计划仍用 v3，下载计划仍用 v1。原远端锁、成功基线与旧计划保持兼容。
+
+| 提交 | 重点 |
+|---|---|
+| `0ad2455` | 范围内 `EXTRA` 在写入前阻断。冲突和初始化先提示预演。单列 `budget_status` 和 `unverifiable_reasons` |
+| `a4f955c` | `sync PLAN TARGET --resume --dry-run` 按原锁和已提交文件估算剩余量，不接管锁 |
+| `d7cae7c` | `download PLAN --local-dir DIR --dry-run` 本地预演，不访问网络或创建目录。列出大小不符和路径阻断 |
+| `c8a88fa` | `branches` 查询模型仓分支。测试服务为各目标分支维护独立提交和文件。拒绝跨分支使用锁或成功记录 |
+| `06f33c7` | 两种 `plan` 支持重复 `--revision` 分别生成 JSON。显式指定 MS 模型分支时固定提交，拒绝在同次执行中重复 `--target-revision` |
+
+**FLARE 1214 需要显式选版本。** [公开接口检查](s0.md#flare-多分支规划)时，默认 `main` 只有 5 个普通文件，`gb202` 有 163 个文件共 395,910,778,517 字节，`source` 有 90 个文件共 170,547,341,124 字节。`source` 的许可未识别。三个分支均已生成真实 HF 源计划，分别对模拟空 MS 分支预演，每份各一批内容提交。MS 公开样本已查分支并验证按提交生成下载计划，禁用直链探测。本轮未读取模型文件、未执行真实上传或建仓。
+
+[多分支命令示例](../README.md#按硬件选择模型分支)与[语义](modelscope-io.md#多分支仓库)区分 HF 源版本和 MS 目标分支。规划可选多个版本，执行、预演、恢复、终止和查询每次只选一个 MS 分支。省略目标分支使用 MS 默认分支。已有分支需分别准备，不支持自动创建自定义分支。应从未带其他分支 `.sync/` 的提交建立目标分支。`--create-private` 只在缺仓时建私有仓并使用 `master`。尚未验证 FLARE 的大文件传输，实际大量下载或同步前先与用户商定机器、分支与流量。
+
+## 上轮 CLI 易用性改动
+
+从 `3d03a0d` 继续，仍使用同步计划 v3，原锁、成功清单和旧版本计划格式保持兼容。按以下顺序可复查该轮实现。
 
 | 提交 | 重点 |
 |---|---|
@@ -38,7 +54,9 @@
 | 下载 | `ms-io download plan ms://owner/repo -o model__example.json` | `ms-io download model__example.json --local-dir ./models` |
 | 同步 | `ms-io sync plan hf://owner/repo -o sync__test.json` | `ms-io sync sync__test.json ms://my-org/isolated-test --workers 4` |
 
-先用 `ms-io sync sync__test.json ms://my-org/isolated-test --dry-run` 预演。终端默认显示动作、读取量和需核对的路径，`-v` 展开全部文件。重定向后获得 JSON。`ready=true` 只表示未发现预演可见的阻断项。正式执行要保留审阅后的选项并去掉 `--dry-run`，重新核对目标。`--transfer-budget 0` 仍可能产生写入。
+下载可用 `ms-io download model__example.json --local-dir ./models --dry-run` 核对剩余下载量。`show` 只统计整份计划。预演跳过大小不符的文件或遇到路径阻断时，返回 2 并保留报告。`--overwrite` 会覆盖所有选中的已有文件。
+
+先用 `ms-io sync sync__test.json ms://my-org/isolated-test --dry-run` 预演。终端默认显示动作、读取量和需核对的路径，`-v` 展开全部文件。重定向后获得 JSON。`ready=true` 只表示未发现预演可见的阻断项。还需核对 `budget_status`，`uncertain` 表示依赖 LFS 复用才能覆盖首轮。正式执行要保留审阅后的选项并去掉 `--dry-run`，重新核对目标。`--transfer-budget 0` 仍可能产生写入。
 
 同步启动时指定 `--create-private` 才能建仓。该选项同时限制已有目标必须是私有仓。执行器使用令牌两次确认缺仓，然后创建私有仓库。缺少许可时先核对来源，用 `--license ID` 指定。新仓初始化文件全在范围外时保留并继续，涉及范围内内容或已有控制记录时停止。此时本次未写锁。核对后按普通启动处理。若首次接管同大小普通文件时才发现内容冲突，先核对并终止持锁任务，解锁后再调整策略。启动时可用 `--overwrite-path` 授权具体冲突，用 `--allow-batches` 允许分批。`--target-revision` 适用于预演、执行、查询、恢复和终止。见[建仓许可规则](modelscope-io.md#新建私有仓库的许可)。
 
@@ -58,9 +76,9 @@
 
 ## 接手中断的同步
 
-1. 保留原计划，在接手机器上单独配置凭据。用 `ms-io show sync__test.json` 核对源提交和计划 ID，再用 `ms-io sync status sync__test.json ms://my-org/isolated-test` 核对目标、文件和锁。使用非默认分支时，在所有操作中追加同一个 `--target-revision BRANCH`。缺失、多出、内容不同或无法核验时返回 2，仍可从报告读取锁和已提交批次。
-2. 本计划成功完成看 `completed=true`，等价于 `verified=true`、`baseline_recorded=true` 且 `lock=null`。退出码 0 仅说明文件一致。文件全部一致时也可能尚未解锁。小批次在首个写请求前中断时，确认旧进程已停、目标符合预期且无锁，直接重跑原计划。提交结果不明、锁属于其他计划或无法确认锁的有效性时，先查明原因。
-3. 若 `lock.matches_plan=true`，确认旧进程已停止，再选择恢复或终止。优先采用 CLI 打印的带 `--run-id` 命令，在接手机器上沿用自己的凭据加载方式。继续传输用 `ms-io sync sync__test.json ms://my-org/isolated-test --resume --workers 4`。若有流量限制，按剩余额度重新指定 `--transfer-budget`。恢复会自动核验并在通过后记录成功基线和解锁。
+1. 保留原计划，在接手机器上单独配置凭据。计划只携带清单。预演和查询只需 MS，正式接管还要访问 HF 和文件分发地址。用 `ms-io show sync__test.json` 核对源提交和计划 ID，再用 `ms-io sync status sync__test.json ms://my-org/isolated-test` 核对目标、文件和锁。使用非默认分支时，在所有操作中追加同一个 `--target-revision BRANCH`。缺失、多出、内容不同或无法核验时返回 2，仍可从报告读取锁和已提交批次。
+2. 本计划成功完成看 `completed=true`，等价于 `verified=true`、`baseline_recorded=true` 且 `lock=null`。退出码 0 仅说明文件一致。文件全部一致时也可能尚未解锁。成功后其他提交推进分支头时，旧计划也可能显示 `completed=false`。小批次在首个写请求前中断时，确认旧进程已停、目标符合预期且无锁，直接重跑原计划。提交结果不明、锁属于其他计划或无法确认锁的有效性时，先查明原因。
+3. 若 `lock.matches_plan=true`，先用 `ms-io sync sync__test.json ms://my-org/isolated-test --resume --run-id RUN_ID --dry-run` 核对剩余批次和读取量。锁无法判断进程存活情况。确认旧进程已停止，再选择恢复或终止。优先采用 CLI 打印的带 `--run-id` 命令，在接手机器上沿用自己的凭据加载方式。继续传输用 `ms-io sync sync__test.json ms://my-org/isolated-test --resume --workers 4`。若有流量限制，按剩余额度重新指定 `--transfer-budget`。接管会更换锁 ID。若再次中断，用 `status` 取最新的 `lock.run_id`。恢复会自动核验并在通过后记录成功基线和解锁。
 4. 决定终止时用 `ms-io sync sync__test.json ms://my-org/isolated-test --abort`。只删除本计划的锁，保留已提交文件和上次成功基线。解锁会改变分支头。原 v3 源计划可以普通启动，重新比较当前目标。无锁时恢复和终止都会被拒绝。两种操作均可附加 `--run-id RUN_ID`，要求锁持有者仍为已核对的 `lock.run_id`。
 
 v3 计划 ID 包含创建时间，重新生成相同源版本的计划也不能接管旧锁。保留原文件，避免用 `-o` 覆盖。远端锁和成功记录新增 `binding`，包含目标起点、实际策略、批次数和执行摘要。恢复时重新读取起始提交、复现动作并核对执行摘要。请在接手机器上使用支持 v3 的客户端。
@@ -78,7 +96,7 @@ v3 计划 ID 包含创建时间，重新生成相同源版本的计划也不能�
 | 入口 | 已完成的工作 |
 |---|---|
 | [pyproject.toml](../pyproject.toml) | Python ≥3.10，发行包和 CLI 为 `ms-io`，导入名为 `ms_io`。0.4.0 尚未发布，仓库仍为 `liuyanyi/ms_ipv6`，计划更名为 `modelscope-io` |
-| [CLI](../src/ms_io/cli.py) | `download plan`、`download test`、`download`、`sync plan`、`sync status`、`sync`、`show`、`--version`。未提供旧 CLI 别名 |
+| [CLI](../src/ms_io/cli.py) | `branches`、`download plan`、`download test`、`download`、`sync plan`、`sync status`、`sync`、`show`、`--version`。未提供旧 CLI 别名 |
 | [预演](../src/ms_io/sync/preview.py) | 与实际启动共用快照，按批次估算首轮 HF 读取，已有成功记录按零传输复核。无源正文、MS 模型正文或 LFS 协商 |
 | [输出](../src/ms_io/console.py) 与[命令提示](../src/ms_io/guidance.py) | Rich 展示和终端宽度适配。按已确认的锁生成命令，Windows 使用 PowerShell 引用，其他平台使用 POSIX shell 引用 |
 | [下载计划](../src/ms_io/download/plan.py) | 解析 `ms://owner/repo` 和简写，校验计划摘要、路径和类型。兼容旧版 v1 下载计划 |
@@ -89,7 +107,7 @@ v3 计划 ID 包含创建时间，重新生成相同源版本的计划也不能�
 | [传输](../src/ms_io/sync/transfer.py) | 普通文件读取时校验与暂存、LFS 逐对象协商与去重、1 MiB 拉取式 PUT、整文件重试、共享传输预算和分阶段计时 |
 | [执行器](../src/ms_io/sync/execute.py) | 启动自动检查锁。锁和批次一起提交，丢失回包先对账，按计划核验[精确 LFS 规则](../src/ms_io/sync/attributes.py)，显式恢复与终止，严格通过后才发布[成功基线](../src/ms_io/sync/state.py) |
 
-下载仍读取 master，默认跳过已有文件，未完成文件重新下载。同步固定源提交并重新核验目标。执行命令分别校验计划类型，只有 show 根据 kind 选择展示方式。旧下载计划只进入下载路径。
+下载省略版本时仍读取 `master`。显式指定模型分支后，将提交号写入 `commit` 和文件 API 地址。下载默认跳过已有文件，未完成文件重新下载。同步固定源提交并重新核验目标。执行命令分别校验计划类型，只有 show 根据 kind 选择展示方式。旧下载计划只进入下载路径。
 
 ### 复查基线
 
@@ -104,13 +122,13 @@ uv run --no-sync mypy src
 uv run --no-sync pytest -q -k "not test_ipv6_connection"
 ```
 
-2026-12-18，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 252 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Windows Python 3.12 加上公网 IPv6 用例共通过 253 项。Ruff 检查、格式和 mypy 全包检查通过。
+2026-12-18，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 284 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Windows Python 3.12 加上公网 IPv6 用例共通过 285 项。Ruff 检查、格式和 mypy 全包检查通过。
 
-本轮[公开仓只读验证](s0.md#v3-只读规划与目标核对)确认规划只发出 2 次 HF GET，预演和查询各发出 5 次 MS GET。两个 HF LFS 文件均匹配，预演均为 `SKIP`，首轮读取上界为 0。状态显示 `verified=true`、`completed=false`。未读取模型正文。用模拟服务验证建仓、初始化、同一源计划多目标、从旧成功基线接管和中断后复核，未写入真实远端仓库。复核本机 20 份 v1 和 12 份 v2 同步计划，计划 ID 与策略均保留。另有 2 份旧下载计划可读，按预期提醒未固定提交。
+先前的[公开仓只读验证](s0.md#v3-只读规划与目标核对)确认规划只发出 2 次 HF GET，预演和查询各发出 5 次 MS GET。两个 HF LFS 文件均匹配，预演均为 `SKIP`，首轮读取上界为 0。状态显示 `verified=true`、`completed=false`。未读取模型正文。用模拟服务验证建仓、初始化、同一源计划多目标、从旧成功基线接管和中断后复核，未写入真实远端仓库。复核本机 20 份 v1 和 12 份 v2 同步计划，计划 ID 与策略均保留。另有 2 份旧下载计划可读，按预期提醒未固定提交。
 
-本轮重点回归见[预演测试](../tests/test_sync_preview.py)、[复制命令回放](../tests/test_sync_guidance.py)、[终端显示](../tests/test_console.py)及[状态测试](../tests/test_sync_cli.py)。实际 PowerShell 调用本机 Python 核对过带空格、中文、单引号、美元符号和前导短横线的参数。
+本轮重点回归见[多分支隔离](../tests/test_branches.py)、[下载版本固定](../tests/test_plan.py)、[下载离线预演](../tests/test_download_preview.py)、[预演测试](../tests/test_sync_preview.py)、[复制命令回放](../tests/test_sync_guidance.py)、[终端显示](../tests/test_console.py)及[状态测试](../tests/test_sync_cli.py)。实际 PowerShell 调用本机 Python 核对过带空格、中文、单引号、美元符号和前导短横线的参数。
 
-从隔离的源码副本离线构建 wheel 与源码包，均通过 `twine check --strict`。解包后的 wheel 可运行 8 个 CLI 帮助入口和 S0 探针帮助。已核对源码包中包含新增测试和交接文档，两个包均未包含环境文件或私有回执。
+从隔离的源码副本离线构建 wheel 与源码包，均通过 `twine check --strict`。解包后的 wheel 可运行 9 个 CLI 帮助入口和 S0 探针帮助。已核对源码包中包含新增测试和交接文档，两个包均未包含环境文件或私有回执。
 
 [v2 真实仓验证](s0.md#v2-元数据规划与普通文件重传)覆盖公开 Qwen 仓的只读规划及状态查询，另在第二个私有测试仓的独立分支完成恢复、重新规划和两次成功重放。重新规划后配置再次上传 549 字节，权重跳过且没有发起 LFS 协商。测试分支保留在 `7db7870ff287`，无锁，主分支未变。
 
@@ -140,7 +158,7 @@ uv run --no-sync pytest -q -k "not test_ipv6_connection"
 
 - 首版只做 HF → MS 模型仓库，预留 MS → HF。通过两个 URI 表示方向。保持 Python 和现有下载能力，不引入常驻服务或 SQLite。
 - 先生成可跨机器审阅的 JSON，再执行。规划只读取 HF，固定源提交和范围。执行时固定目标基线和策略。目标意外变化时停止。调整 workers 不改变计划身份。
-- 记录源提交，不迁移 Git 历史。目标 `.sync/` 保存成功基线、逐文件清单和临时锁。额外文件默认保留并报告，严格核验失败不推进基线。
+- 记录源提交，不迁移 Git 历史。目标 `.sync/` 保存成功基线、逐文件清单和临时锁。目标独有文件保留并报告。范围内存在 `EXTRA` 时在写入前停止。严格核验失败不推进基线。
 - 传输与发布分开。优先一次提交模型内容，锁和核验记录可产生额外提交。不能为减少提交次数而丢失文件级恢复能力。
 
 ## S0 实验结论

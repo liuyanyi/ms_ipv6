@@ -12,10 +12,11 @@ ModelScope IO 是社区维护的 ModelScope 下载与仓库迁移工具。发行
 
 | 计划 | 默认文件名 |
 |---|---|
-| 下载 | `{repo_type}__{repo_id}.json` |
-| 同步 | `sync__{源仓ID}__{plan_id前12位}.json` |
+| 下载，未指定版本 | `{repo_type}__{repo_id}.json` |
+| 同步，未指定版本 | `sync__{源仓ID}__{plan_id前12位}.json` |
+| 显式指定版本 | `{model、dataset 或 sync}__{仓库ID}__{版本名}__{plan_id前12位}.json` |
 
-同步文件名不含协议前缀，超过 255 个 UTF-8 字节时使用 `sync__{完整plan_id}.json`。同步计划会打印实际路径。每次生成 v3 源计划都产生新的计划 ID。可复制同一份计划到另一台机器，也可用于不同目标。恢复时保留原文件，指定原目标和分支。
+版本名中的斜杠等特殊字符换为下划线，最多保留 48 个字符。文件名不含协议前缀，超过 255 个 UTF-8 字节时仅保留类型前缀与完整计划 ID。同步计划会打印实际路径。每次生成 v3 源计划都产生新的计划 ID。可复制同一份计划到另一台机器，也可用于不同目标。恢复时保留原文件，指定原目标和分支。
 
 ### 下载到本地
 
@@ -25,7 +26,7 @@ ms-io show qwen.json
 ms-io download qwen.json --local-dir ./models/Qwen3-0.6B
 ```
 
-下载也接受原有的 `Qwen/Qwen3-0.6B` 简写。沿用模型与数据集自动识别、显式类型选择、路径过滤和 IPv6 下载策略。下载目标目录及 DNS 选项属于执行环境。当前下载计划使用 master，保留旧下载计划的读取能力，缺少固定版本的旧计划必须提示其保证范围，禁止将其解释为同步计划。
+下载也接受原有的 `Qwen/Qwen3-0.6B` 简写。沿用模型与数据集自动识别、显式类型选择、路径过滤和 IPv6 下载策略。下载目标目录及 DNS 选项属于执行环境。下载默认沿用 `master`。显式选择模型分支时，先解析到完整提交。旧下载计划仍可读取，缺少固定版本时注意分支移动的风险。
 
 ### 仓库间同步（实验性）
 
@@ -49,20 +50,55 @@ ms-io sync status gb202.json ms://my-org/model-gb202
 
 URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径和路径穿越。源分支、标签或提交由 `--revision` 指定，省略时解析源默认分支。目标必须是分支，已有仓库默认使用其默认分支，新仓默认 `master`。自定义分支不存在时明确报错。源站点记录在计划中，执行同步时必须一致。MS 站点由执行环境指定。恢复时还要匹配远端锁记录的目标站点、仓库和分支。
 
+## 多分支仓库
+
+```bash
+ms-io branches hf://example/model
+ms-io sync plan hf://example/model --revision main --revision gb202
+ms-io branches ms://my-org/model
+ms-io download plan model ms://my-org/model --revision gb202 -o model__gb202.json
+```
+
+- `branches` 只列模型分支。HF 使用 `/api/models/{repo}/refs` 的 `branches`，MS 使用[发布时相同的分支引用](sync.md#从快照生成计划)。不混入标签，不按提交相同猜测默认分支。终端显示 Rich 表格，管道输出 `uri`、`site` 和按名称排序的 `branches[]`，每项包含 `name` 和完整 `commit`。查询不固定下一次规划时的分支头。需要精确复现时用完整提交号规划。
+- 两个 `plan` 均可重复指定不同的 `--revision REF`。共用筛选条件，每个版本独立保存。指定多个版本时省略 `-o`。同步多版本规划默认逐份打印摘要与路径，加 `-v` 展开全部文件，或稍后用 `show`。一个版本失败会停止后续规划，已经保存的计划仍在。
+- HF 源分支、标签和完整提交只决定源快照。MS 模型下载显式指定分支或 40 位小写提交号时，下载计划 v1 增加 `commit`，保留 `revision` 原值。目录请求和每条文件 API URL 均使用 `commit`。下载阶段沿用原直链处理。省略版本时仍使用 `master`。数据集将版本交给 Hub 客户端，不保证固定提交。
+- 一次 `sync` 或 `sync status` 只接受一个 MS 目标分支。`--target-revision` 需在执行、预演、查询、接管和终止时保持一致。省略则选择 MS 默认分支。对多个硬件版本分别使用独立分支或仓库，避免同一路径相互覆盖。工具不自动创建自定义分支，也不迁移 Git 历史。新分支应从未带其他分支 `.sync/` 的提交建立。参见 [FLARE 示例](../README.md#按硬件选择模型分支)。
+
 ## 命令契约
 
 | 命令 | 行为 |
 |---|---|
 | `--version` | 打印版本后退出 |
-| `download plan` / `sync plan` | 同步规划只访问 HF，固定源提交并识别许可。下载规划访问 MS，沿用 master。两者均不写远端 |
+| `branches URI` | 查询 HF 或 MS 模型仓的分支和完整提交号 |
+| `download plan` / `sync plan` | 同步规划只访问 HF，固定源提交并识别许可。下载规划访问 MS 并探测直链。两者均不写远端 |
 | `show PLAN` | 离线审阅下载或同步计划，显示文件清单及统计。v3 源计划还会列出许可和首轮流量上界 |
 | `download PLAN --local-dir DIR` | 只接受下载计划。下载到本地，默认跳过已有文件，使用 `--overwrite` 重新下载并替换 |
+| `download PLAN --local-dir DIR --dry-run` | 只查看本地路径、已有文件大小及待下载字节数。允许与 `--overwrite` 合用 |
 | `download test PLAN` | 只检查下载计划中的 raw 域名 AAAA 解析，不写文件。`--raw-dns` 可重复指定 |
 | `sync PLAN ms://owner/repo --dry-run` | 只读预演普通启动。按目标快照列出动作、冲突和首轮读取量，不建仓、不写锁、不协商 LFS |
 | `sync PLAN ms://owner/repo` | 读取 MS 目标快照和历史基线，确定文件动作，检查冲突后执行。有锁时停止。相同计划在成功提交上只读复核 |
+| `sync PLAN ms://owner/repo --resume --dry-run` | 只读核对匹配的锁、原执行策略和文件。估算剩余读取量，不接管锁 |
 | `sync PLAN ms://owner/repo --resume` | 使用原计划接管匹配的锁，核对已提交批次后从剩余文件继续 |
 | `sync PLAN ms://owner/repo --abort` | 终止这次同步，只删除匹配的锁，保留模型文件和上次成功基线 |
 | `sync status PLAN ms://owner/repo` | 只读核对范围内的目标文件，输出差异、锁和成功基线状态。文件一致返回 0，有差异或证据不足返回 2 |
+
+### 下载预演
+
+```bash
+ms-io download model__gb202.json --local-dir ./models/gb202 --dry-run
+ms-io download model__gb202.json --local-dir ./models/gb202 --overwrite --dry-run
+```
+
+`show` 统计整个计划。`download --dry-run` 仅读取计划和本地文件系统元数据，不创建下载器、目录或临时文件，不检查 DNS，不校验正文和可用空间。终端使用 Rich，大于 12 项时默认只显示异常路径。加 `-v` 展开全部文件，重定向输出完整 JSON。报告不含下载链接。
+
+| 字段 | 含义 |
+|---|---|
+| `files[].action` | `DOWNLOAD` 新增，`SKIP` 已存在并跳过，`OVERWRITE` 覆盖，`BLOCKED` 路径冲突或不可用 |
+| `files[].size`、`local_size`、`size_mismatch` | 计划字节数和本地字节数。未知或不存在时为 null。两边都已知但不同才标记大小不符 |
+| `summary.known_download_bytes`、`unknown_download_sizes` | 仅统计新增与覆盖。已知字节总和与未知大小的文件数分别报告，不计重试 |
+| `summary.skipped_size_mismatches` | 仍将跳过的大小不符文件数。正式下载默认按存在性跳过，不会自动覆盖 |
+
+有路径阻断或将跳过大小不符的文件时 `ready=false`，返回 2。其他有效预演返回 0，非法计划等错误返回 1。大小相同也不能证明内容一致。已有分支同名文件时建议使用不同的本地目录。
 
 ### 同步参数
 
@@ -70,9 +106,9 @@ URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径�
 |---|---|
 | `-o FILE` | sync plan 可选。自动命名符合 Git 忽略的 `sync__*.json`。只执行可信来源的计划 |
 | `--allow-pattern`、`--ignore-pattern` | sync plan 可重复。区分大小写，目录模式以 `/` 结尾，排除优先 |
-| `--revision REF` | `sync plan` 指定 HF 分支、标签或固定提交 |
+| `--revision REF` | `sync plan` 指定 HF 分支、标签或固定提交。可重复，多版本时省略 `-o` |
 | `--target-revision BRANCH` | `sync` 与 `sync status` 指定 MS 分支。接管和终止时也要指定原分支 |
-| `--dry-run` | 预演本次启动参数。与 `--resume`、`--abort` 互斥，不接受 `--run-id`。已有锁时改用 `sync status` |
+| `--dry-run` | 预演普通启动，或与 `--resume` 合用预演恢复。与 `--abort` 互斥。只有恢复预演可带 `--run-id` |
 | `--overwrite-path PATH` | `sync` 启动时可重复。仅接受冲突或首次接管时要求内容一致的精确路径，包含目标独立删除。MS 已有文件缺少 SHA-256 时不能强制覆盖 |
 | `--create-private` | 仅允许私有目标。已有公开仓和内部可见仓会停止。正式启动时带令牌两次确认缺仓后才创建，仅可新建 master 分支 |
 | `--license ID` | 仅配合 `--create-private` 指定建仓许可，显式值优先。省略时采用源计划中识别的许可 |
@@ -103,11 +139,15 @@ ms-io sync gb202.json ms://my-org/model-gb202 --target-revision master --dry-run
 
 `show` 离线看源计划，`--dry-run` 回答按这些参数启动会发生什么，`sync status` 核对当前文件和锁。预演可使用普通启动时的分支、私有仓保护、建仓许可、逐路径覆盖、分批和预算选项。检查过程中只对 MS 发出 GET，读取元数据、分支引用和必要的 `.sync/` 控制文件。不会读取 HF 或 MS 模型正文、协商 LFS 对象、创建仓库、持锁、发布或改写计划。末尾重新核对目标分支头与可见性。公开目标支持匿名预演，实际同步仍需令牌。
 
-在终端中，`sync plan`、`show` 和预演使用 Rich 展示。预演最多 12 条时直接列出全部路径，超过时默认只列 `CONFLICT`、`BLOCKED`、`EXTRA` 与执行时待核对的路径，加 `-v` 可展开。重定向或通过管道读取时，`sync plan` 与 `show` 保留制表符分隔的清单，预演提供完整 JSON，包含下列字段。
+恢复预演使用 `sync PLAN TARGET --resume --dry-run [--run-id RUN_ID]`，可用 `--transfer-budget` 指定本次剩余额度。必须有原计划的有效锁，不能更改建仓、覆盖和分批策略。只读重建原动作并核对已提交文件，不接管锁、不重算源版本。如有需要逐字核对的范围外 `.gitattributes` 改动，预演给出提示，正式恢复时才读取原文。
+
+在终端中，`sync plan`、`show` 和预演使用 Rich 展示。预演最多 12 条时直接列出全部路径，超过时默认只列 `CONFLICT`、`BLOCKED`、`EXTRA` 与执行时待核对的路径，加 `-v` 可展开。重定向或通过管道读取时，单版本 `sync plan` 与 `show` 保留制表符分隔的清单，预演提供完整 JSON，包含下列字段。
 
 | 字段 | 解释 |
 |---|---|
 | `dry_run`、`ready` | `dry_run=true`。`ready=true` 表示未发现已知的阻断条件，无法保证实际写入权限、对象复用或最终核验结果 |
+| `resume`、`lock`、`committed_batches` | 恢复预演列出匹配锁的 `run_id` 与已提交批数，已提交路径为 `SKIP`，`committed_batch` 保留原批次。`summary.batches` 与读取量只计剩余工作 |
+| `budget_status` | `unlimited` 未传本次预算，`sufficient` 可覆盖首轮上界，`uncertain` 需复用部分 LFS 对象，`insufficient` 低于必读量。`ready=true` 仍可能为 `uncertain` |
 | `target`、`baseline` | 目标地址、站点、分支、可见性和当前提交。`baseline` 为同源成功记录的计划 ID 和源提交，无可用同源记录时为 null |
 | `create_private`、`license`、`replay` | 预计会创建私有仓时列出许可。原计划已在当前提交成功且仍能核验时 `replay=true`，全部跳过、读取量为 0 |
 | `files[]` | 逐文件的 `path`、`size`、`publish`、`transfer`、`batch` 和 `reason`。首次接管同大小普通文件时标记 `require_match=true`，执行时读取 HF 才能判定是否一致 |
@@ -117,7 +157,9 @@ ms-io sync gb202.json ms://my-org/model-gb202 --target-revision master --dry-run
 | `summary.read_upper_bytes` | 上两项之和。只统计已安排批次的文件，排除冲突与阻断路径。解决冲突后重新预演。重试、编码开销和控制文件不计在内 |
 | `transfer_budget`、`needs_allow_batches`、`issues`、`warnings` | 本次读取预算、是否仍需授权分批、阻断原因和风险提醒 |
 
-没有已知阻断时返回 0。冲突、证据不足、会导致严格核验失败的目标独有文件、未授权的必要分批或预算低于必读量时仍输出预演报告，返回 2。预算落在必读量和首轮上界之间时提示复用风险。检查时有锁、权限不足、目标移动、私有仓保护不满足、缺仓未授权或建仓许可不明时停止并返回 1。命令行参数错误返回 2。
+没有已知阻断时返回 0。冲突、证据不足、会导致严格核验失败的目标独有文件、未授权的必要分批或预算低于必读量时仍输出预演报告，返回 2。预算落在必读量和首轮上界之间时提示复用风险。普通预演遇锁、恢复预演缺锁或锁不匹配、权限不足、目标移动、私有仓保护不满足、缺仓未授权或建仓许可不明时停止并返回 1。命令行参数错误返回 2。
+
+范围内的目标独有文件 `EXTRA` 会保留并阻止发布。请先核对范围，必要时使用 `--ignore-pattern` 重新规划。`--overwrite-path` 不会删除目标独有文件。冲突和建仓初始化提示均先给出预演命令。
 
 预演不会保留目标快照或授权下次写入。确认后保留原选项并去掉 `--dry-run`，正式启动会重新核对目标。即使全部文件为 `SKIP`，首次同步仍可能写入成功基线。`--transfer-budget 0` 也允许写入。
 
@@ -137,6 +179,8 @@ ms-io sync sync__new.json ms://my-org/new-model --create-private
 
 ### 站点与凭据
 
+跨机带走原始 JSON 即可，计划不含正文和凭据。源规划只需访问 HF，目标预演和查询只需访问 MS。正式发布和恢复需要访问 HF 文件分发地址、MS 及上传站点。接手机器需单独配置访问令牌和网络。锁记录不表示进程仍存活。接管后换用新锁 ID，再次中断时重新查询 `status`。
+
 执行端从当前环境读取 `HF_ENDPOINT` 和 `MODELSCOPE_ENDPOINT`，默认分别为 `https://huggingface.co` 与 `https://modelscope.cn`。两端只接受可信 HTTPS 站点。令牌随各自站点请求发送。跨域 GET 和 HEAD 不自动转发凭据，PUT 与 POST 不跟随重定向。若服务要求向单独的上传站点发送 MS 令牌，须独立核实站点后在执行环境显式设置 `MODELSCOPE_LFS_ENDPOINT`，不得从计划或签名链接推断。中国站私有仓实测值为 `https://lfs.modelscope.cn`。该配置也限定 Git LFS 下载授权可用于哪个站点的 HEAD 请求。
 
 ### 文件核验与退出码
@@ -147,11 +191,11 @@ ms-io sync sync__new.json ms://my-org/new-model --create-private
 ms-io sync status gb202.json ms://my-org/model-gb202
 ```
 
-目标文件的大小和 SHA-256 取自 MS API。HF LFS 文件的预期摘要保存在计划中。HF 普通文件的预期摘要在上传时由源字节计算，随批次写入锁，成功后由本计划的清单提供。首次执行前、尚未完成的批次或终止后，普通文件即使同名同大小也可能列入 `unverifiable`。MS 缺少文件摘要时不会回读模型文件。
+目标文件的大小和 SHA-256 取自 MS API。HF LFS 文件的预期摘要保存在计划中。HF 普通文件的预期摘要在上传时由源字节计算，随批次写入锁，成功后由本计划的清单提供。首次执行前、尚未完成的批次或终止后，普通文件即使同名同大小也可能列入 `unverifiable`。MS 缺少文件摘要时不会回读模型文件。`unverifiable_reasons` 按路径区分 `missing_source_digest`（缺少源摘要）、`missing_target_digest`（缺少 MS 摘要）、`missing_both_digests`（两者均缺）。终端提示给出中文原因。
 
 `sync status` 和正式 `sync PLAN ms://owner/repo` 在标准输出提供 JSON。终端摘要、错误和下一步操作提示写到标准错误。`completed=true` 同时要求 `verified=true`、`baseline_recorded=true` 和 `lock=null`。文件全部一致时 `verified=true`，退出码为 0。缺失、多出、内容不同或无法核验时仍输出报告，退出码为 2。同步中断后尚有缺失文件时也会返回 2，脚本应继续读取报告中的锁信息。执行或协议错误返回 1，命令参数错误由 argparse 返回 2。启动时已知的冲突在发布前列出并停止。首次接管同大小普通文件时，只有执行中读到源内容才能发现摘要差异，此时可能已持锁。
 
-`sync status` 中的 `baseline_recorded` 表示本计划的成功记录是否对应当前提交。`lock` 为空表示当前未见锁。有锁时，`lock.matches_plan` 表示锁与计划和目标分支头能否对应，进程是否仍在运行需另行确认。即使所有文件一致，也可能尚未提交成功记录并解锁。`target_moved` 表示目标相对本次同步起点的变化，尚未绑定目标时为 null。`committed_batches` 无法确认时为 null，`uncommitted_blobs` 为 unknown。终止成功返回 `aborted=true`、`completed=false`，`released` 为移除的锁持有者 ID。
+`sync status` 中的 `baseline_recorded` 表示本计划的成功记录是否对应当前提交。后续手工提交可使 `completed=false`，即使原计划当时已成功。`lock` 为空表示当前未见锁。有锁时，`lock.matches_plan` 表示锁与计划和目标分支头能否对应，进程是否仍在运行需另行确认。即使所有文件一致，也可能尚未提交成功记录并解锁。`target_moved` 表示目标相对本次同步起点的变化，尚未绑定目标时为 null。`committed_batches` 无法确认时为 null，`uncommitted_blobs` 为 unknown。终止成功返回 `aborted=true`、`completed=false`，`released` 为移除的锁持有者 ID。
 
 CLI 只在能够确认锁与本计划匹配时给出带 `--run-id` 的接管或终止命令。提交结果未确认时先查 `status`。确认旧进程已停后再操作。提示中的命令保留计划、目标和已知分支，在 Windows 使用 PowerShell 引用，在其他平台使用 POSIX shell 引用。若使用 uv 加载凭据，复制时沿用原来的 `uv run --no-sync --env-file .env` 前缀。按可用额度调整读取预算。
 

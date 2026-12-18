@@ -4,7 +4,7 @@
 
 - 自动识别模型和数据集，也可手动指定类型。
 - 使用轻量 `modelscope-hub` 客户端，无需安装完整 ModelScope SDK。
-- 支持文件通配过滤、并发下载、已有文件跳过和覆盖。
+- 支持查询模型分支、按版本分别规划、文件通配过滤、并发下载和离线预演。
 - 提供 raw 域名 AAAA 解析测试与连接日志。
 - 文件元数据可用时，下载完成后校验大小和 SHA-256。
 - 实验性支持 Hugging Face → ModelScope 模型同步，固定源提交，提供只读核验和显式中断恢复。
@@ -29,8 +29,9 @@ python -m pip install .
 # 生成计划，自动识别仓库类型
 ms-io download plan ms://Qwen/Qwen3-0.6B
 
-# 离线审阅文件清单和预计下载量
+# 查看计划中的全部文件，再按本地已有文件估算剩余下载量
 ms-io show model__Qwen__Qwen3-0.6B.json
+ms-io download model__Qwen__Qwen3-0.6B.json --local-dir ./downloads/Qwen3-0.6B --dry-run
 
 # 检查 CDN 直链域名的 IPv6 解析
 ms-io download test model__Qwen__Qwen3-0.6B.json --raw-dns auto
@@ -46,7 +47,9 @@ ms-io download plan ms://tencent-community/CL-bench
 ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads/CL-bench
 ```
 
-下载计划默认命名为 `{repo_type}__{repo_id}.json`，仓库 ID 中的 `/` 替换为 `__`。也可通过 `-o` 或 `--output` 指定输出文件。下载默认跳过已有文件，重新下载时加 `--overwrite`。
+`show` 统计整份计划。`download --dry-run` 只检查本地路径和大小，不联网、不建目录、不读文件内容。已有文件大小不符时会提示仍将跳过，并返回 2。只需补齐个别文件时，先移走对应文件。`--overwrite` 将覆盖选中范围内的**全部**已有文件，可先配合 `--dry-run` 查看代价。
+
+未指定版本的下载计划默认命名为 `{repo_type}__{repo_id}.json`，仓库 ID 中的 `/` 替换为 `__`。也可通过 `-o` 或 `--output` 指定输出文件。下载默认跳过已有文件，重新下载时加 `--overwrite`。
 
 ## HF → ModelScope 同步（实验性）
 
@@ -54,9 +57,44 @@ ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads
 
 | 想了解什么 | 命令 | 访问范围 |
 |---|---|---|
+| HF 或 MS 有哪些模型分支 | `ms-io branches URI` | 只读指定站点的分支引用 |
 | 这次选了哪些源文件 | `ms-io show PLAN` | 离线读计划 |
 | 现在执行会改哪些文件、要读多少数据 | `ms-io sync PLAN TARGET --dry-run` | 只读 MS 元数据和 `.sync/` 控制文件 |
+| 恢复还要读多少数据 | `ms-io sync PLAN TARGET --resume --dry-run` | 只读 MS，核对原计划和锁 |
 | 目标文件是否一致、这次同步是否完成 | `ms-io sync status PLAN TARGET` | 只读 MS 元数据和 `.sync/` 控制文件 |
+
+**跨机时只复制原计划 JSON。** 计划中没有模型正文和令牌。规划机只需访问 HF，预演和 `status` 只需访问 MS。正式执行或接管的机器需要能访问 HF 源站及文件分发地址、MS 目标站和上传站点。每台机器单独配置凭据。MS 写入需要 `MODELSCOPE_API_TOKEN`，受限 HF 仓库还需要 `HF_TOKEN` 或 `HUGGINGFACE_API_TOKEN`。
+
+### 按硬件选择模型分支
+
+[FLARE 1214](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE) 的默认 `main` 在[本次检查](docs/s0.md#flare-多分支规划)中只有 5 个普通文件。要选约 396 GB 的硬件权重，指定 `gb202`。先查看分支，再生成独立计划。
+
+```bash
+ms-io branches hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE
+ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --revision gb202 -o sync__gb202.json
+ms-io show sync__gb202.json
+```
+
+下例假定你已在 MS 创建独立的 `gb202` 分支。`--revision` 选 HF 源，`--target-revision` 选 MS 目标。**省略目标分支会使用 MS 默认分支**。工具不会按 HF 分支名自动建分支。`--create-private` 只在缺仓时创建带 `master` 的私有仓。
+
+```bash
+ms-io branches ms://my-org/flare
+ms-io sync sync__gb202.json ms://my-org/flare --target-revision gb202 --dry-run
+ms-io sync status sync__gb202.json ms://my-org/flare --target-revision gb202
+```
+
+同时检查多个版本时可重复 `--revision`，此时省略 `-o`。下面只生成三份源计划，不执行同步。每份计划固定自己的源提交和许可，依次对选定的目标分支预演、执行和核对。新目标分支应从未包含其他分支 `.sync/` 记录的提交建立。也可用不同的 MS 仓库分别保存各版本。
+
+```bash
+ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --revision main --revision gb202 --revision source
+```
+
+从已有的 MS 模型分支下载时，为不同分支使用不同的本地目录，避免同名文件被跳过。显式选择模型分支后，计划会记录分支名和完整提交，目录与文件 API 地址使用该提交。生成下载计划时会探测文件直链。
+
+```bash
+ms-io download plan model ms://my-org/flare --revision gb202 -o model__gb202.json
+ms-io download model__gb202.json --local-dir ./downloads/flare/gb202 --dry-run
+```
 
 ### 在公开仓试用只读命令
 
@@ -69,9 +107,9 @@ ms-io sync status sync__review.json ms://Qwen/Qwen3-0.6B
 
 这四步不下载模型正文，也不写仓库。[实测](docs/s0.md#v3-只读规划与目标核对)中两个 LFS 文件均为 `SKIP`，预计 HF 读取量为 0。`status` 报告 `verified=true`、`completed=false`。文件已一致，目标没有这份新计划的成功记录。
 
-**判断整次同步是否完成看 `completed`。** 它要求文件一致、本计划的成功基线对应当前提交、当前无锁。`status` 退出码只表示文件核验结果。一致返回 0，缺失、多出、内容不同或无法核验返回 2，仍可读取 JSON 中的锁和差异。
+**判断整次同步是否完成看 `completed`。** 它要求文件一致、本计划的成功基线对应当前提交、当前无锁。`status` 退出码只表示文件核验结果。一致返回 0，缺失、多出、内容不同或无法核验返回 2，仍可读取 JSON 中的锁和差异。若成功后有人又提交了其他文件，原计划的 `completed` 可能变为 `false`。它描述当前提交，历史上成功的同步仍然有效。
 
-预演在终端用 Rich 展示动作、冲突路径和读取量。超过 12 条时默认只列需核对的路径，加 `-v` 展开。重定向预演输出可取得全部文件的 JSON。`sync` 正式执行和 `sync status` 的标准输出仍为 JSON。命令提示写到标准错误，详见[预演与预算](docs/modelscope-io.md#只读预演)。
+预演在终端用 Rich 展示动作、冲突路径和读取量。超过 12 条时默认只列需核对的路径，加 `-v` 展开。重定向预演输出可取得全部文件的 JSON。`sync` 正式执行和 `sync status` 的标准输出仍为 JSON。命令提示写到标准错误。`ready=true` 只表示未发现阻断项。`budget_status=uncertain` 表示预算需要依赖部分 LFS 复用，仍可能耗尽。详见[预演与预算](docs/modelscope-io.md#只读预演)。
 
 ### 用私有仓同步两个小文件
 
@@ -127,7 +165,7 @@ ms-io sync sync__latest.json ms://my-org/qwen-mirror --create-private --transfer
 
 新计划每次都重新读取和发布 HF 普通 Git 文件。只有 HF LFS 文件可以按目标摘要跳过或按对象去重。普通文件转 MS LFS 后即使可复用对象、省去 PUT，仍需从 HF 重读。重新运行已成功的原计划且目标提交未变时只做核验。
 
-若 MS 上的 `README.md` 被单独修改，预演会列出 `CONFLICT`。只在核对后允许覆盖该文件时添加 `--overwrite-path README.md`，再次预演。若无冲突则省略该选项。`BLOCKED` 需要先解决证据不足等问题。`EXTRA` 会保留，导致严格核验失败，需先核对同步范围。详见[三方比较](docs/sync.md#从快照生成计划)。
+若 MS 上的 `README.md` 被单独修改，预演会列出 `CONFLICT`。只在核对后允许覆盖该文件时添加 `--overwrite-path README.md`，再次预演。若无冲突则省略该选项。`BLOCKED` 需要先解决证据不足等问题。`EXTRA` 是范围内的目标独有文件。工具会保留这些文件，并在写锁、传输和发布前停止。需要保留在范围外时，重新规划并用 `--ignore-pattern` 排除相应路径。详见[三方比较](docs/sync.md#从快照生成计划)。
 
 ```bash
 # 仅适用于已确认要覆盖 README.md 的情况
@@ -145,27 +183,28 @@ ms-io sync status sync__latest.json ms://my-org/qwen-mirror --target-revision st
 ```
 
 - `completed=true` 时已完成。无锁且未完成时，确认旧进程已停、目标符合预期，再按原参数普通启动。
-- `lock.matches_plan=true` 时，确认旧进程已停止，再从下面两项中选择一项。把 `RUN_ID` 替换为刚查到的 `lock.run_id`，或直接使用 CLI 打印的带 ID 命令。持有者变化时会停止。
+- `lock.matches_plan=true` 只说明锁匹配，无法判断旧进程是否存活。可先只读预演剩余工作量。确认旧进程已停止后，再决定恢复或终止。把 `RUN_ID` 替换为刚查到的 `lock.run_id`，或直接使用 CLI 打印的带 ID 命令。持有者变化时会停止。
 - 锁不匹配时，核对原计划、仓库和分支。重新规划会产生新 ID，无法接管旧锁。
 
 | 目的 | 命令 |
 |---|---|
+| 只读估算剩余 HF 读取量，不接管锁 | `ms-io sync sync__latest.json ms://my-org/qwen-mirror --target-revision staging --resume --run-id RUN_ID --dry-run --transfer-budget 2G` |
 | 按已提交文件恢复，预算按剩余额度填写 | `ms-io sync sync__latest.json ms://my-org/qwen-mirror --target-revision staging --resume --run-id RUN_ID --transfer-budget 2G` |
 | 终止本次同步并移除锁，保留已提交文件和旧基线 | `ms-io sync sync__latest.json ms://my-org/qwen-mirror --target-revision staging --abort --run-id RUN_ID` |
 
-`--abort` 不会关闭远端进程。[文件级续传](docs/sync.md#文件级续传)会重新确认完整对象，未传完且仍需上传的文件从头重传。首次接管同名同大小的普通文件若在执行时发现内容不同，会留下锁。决定覆盖前先终止并解锁，再以 `--overwrite-path` 预演，最后普通启动。
+每次调用的 `--transfer-budget` 独立计算，重新指定剩余额度。恢复接管会更换锁 ID。若再次中断，重新查询 `status` 并采用新的 `--run-id`。`--abort` 不会关闭远端进程。[文件级续传](docs/sync.md#文件级续传)会重新确认完整对象，未传完且仍需上传的文件从头重传。首次接管同名同大小的普通文件若在执行时发现内容不同，会留下锁。决定覆盖前先终止并解锁，再以 `--overwrite-path` 预演，最后普通启动。
 
 ### 站点和传输说明
 
 中国站通过同站点的 `.git/info/refs` HTTPS 请求确认分支头，无需安装 Git。私有仓 LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。HF 普通文件转 MS LFS 时逐个暂存，超过 8 MiB 使用系统临时目录。HF LFS 权重直接流式传输。
 
-MS 目标文件核验依赖 API 提供的大小和 SHA-256。普通文件的预期摘要在执行时计算，尚无本计划的记录时同大小文件可能列入 `unverifiable`。文本换行转换仍按原始字节严格核验。范围外 `.gitattributes` 的追加检查、[提交次数](docs/sync.md#提交次数)、[分段耗时](docs/sync.md#核验与报告)与[单写者约束](docs/sync.md#http-发布的单写者约束)见[同步设计](docs/sync.md)。实测见[小文件提交合并](docs/s0.md#小文件提交合并实测)。
+MS 目标文件核验依赖 API 提供的大小和 SHA-256。普通文件的预期摘要在执行时计算，尚无本计划的记录时同名同大小文件可能列入 `unverifiable`。`unverifiable_reasons` 会按路径说明缺少源摘要、目标摘要还是两者都缺。文本换行转换仍按原始字节严格核验。范围外 `.gitattributes` 的追加检查、[提交次数](docs/sync.md#提交次数)、[分段耗时](docs/sync.md#核验与报告)与[单写者约束](docs/sync.md#http-发布的单写者约束)见[同步设计](docs/sync.md)。实测见[小文件提交合并](docs/s0.md#小文件提交合并实测)。
 
 ## 从 ms-ipv6 迁移
 
 新发行包和命令为 `ms-io`，Python 包为 `ms_io`。从源码安装后，用 `download plan` 生成下载计划，用 `download` 执行下载。旧版 v1 下载计划可直接用于 `show`、`download test` 和 `download`。同步使用 `sync plan` 和 `sync`，两个执行入口各自校验计划类型。
 
-新下载计划包含 `kind=download`、`schema_version=1`、源 URI 和内容摘要 `plan_id`。新同步计划使用 `kind=sync` 和 `schema_version=3`。v1、v2 同步计划已绑定目标，继续使用 `ms-io sync PLAN` 和 `ms-io sync status PLAN`，无需追加地址。原动作与预算不变。只执行可信来源的计划，摘要用于检错。下载仍使用 master，未固定 Git 提交。需要追踪变更时重新生成计划。带查询参数的 CDN 直链只记录主机名，执行时重新获取，私有仓库需在执行环境配置凭据。任一文件下载失败时 download 返回非零退出码。
+新下载计划包含 `kind=download`、`schema_version=1`、源 URI 和内容摘要 `plan_id`。新同步计划使用 `kind=sync` 和 `schema_version=3`。v1、v2 同步计划已绑定目标，继续使用 `ms-io sync PLAN` 和 `ms-io sync status PLAN`，无需追加地址。原动作与预算不变。只执行可信来源的计划，摘要用于检错。下载未指定 `--revision` 时沿用 `master`，未固定 Git 提交。需要追踪变更时重新生成计划。带查询参数的 CDN 直链只记录主机名，执行时重新获取，私有仓库需在执行环境配置凭据。任一文件下载失败时 download 返回非零退出码。
 
 ## 生成计划
 
@@ -184,7 +223,8 @@ ms-io download plan dataset tencent-community/CL-bench
 
 | 选项 | 说明 |
 | --- | --- |
-| `-o, --output FILE` | 指定计划输出路径 |
+| `-o, --output FILE` | 指定单份计划输出路径 |
+| `--revision REF` | 模型分支、40 位提交或数据集版本。可重复，每个版本单独生成计划。显式版本的默认文件名带版本与计划 ID |
 | `--allow-pattern PATTERN` | 只保留匹配的文件，可重复指定 |
 | `--ignore-pattern PATTERN` | 排除匹配的文件，可重复指定，优先于允许规则 |
 | `--token TOKEN` | 显式指定 ModelScope token |
@@ -209,6 +249,7 @@ ms-io download <plan.json> --local-dir <DIR> [选项]
 | 选项 | 说明 |
 | --- | --- |
 | `--local-dir DIR` | 下载根目录，必填 |
+| `--dry-run` | 离线预演下载、跳过、覆盖和路径阻断。加 `-v` 展示全部路径，重定向输出 JSON |
 | `--workers N` | 并发数，默认 `4` |
 | `--timeout SEC` | HTTP 超时秒数，默认 `60` |
 | `--overwrite` | 重新下载已有目标文件，完成后替换 |

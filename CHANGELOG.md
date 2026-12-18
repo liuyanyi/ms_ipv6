@@ -5,14 +5,18 @@
 - 发行包和 CLI 更名为 `ms-io`，模块迁入 `src/ms_io`。下载使用 `download plan`、`download test` 和 `download`。同步使用 `sync plan`、`sync` 和 `sync status`。两类计划都可用 `show` 离线审阅。
 - 精简 CLI。版本查询统一用 `ms-io --version`，下载覆盖统一用 `--overwrite`。移除 `ms-io version` 和 `--no-skip-existing`。同步规划省略 `-o` 时按源仓和计划 ID 自动命名。
 - 支持 `ms://owner/repo`、仓库 ID 简写及旧 v1 下载计划。新计划包含类型和摘要，执行前检查路径与内容。
+- 新增 `branches` 列出 HF 或 MS 模型分支与完整提交。两种 `plan` 支持多个 `--revision`，每个版本保存独立计划。下载显式选择 MS 模型分支时固定提交。同步按 `--target-revision` 选择单个已有分支。
+- `download PLAN --local-dir DIR --dry-run` 只读本地路径和大小。区分新增、跳过、覆盖和路径阻断，并报告大小不符及未知大小的文件。
 - 下载失败返回非零退出码。带查询参数的 CDN 地址在执行时重新获取。
 - 增加实验性 HF → ModelScope 模型同步。支持固定版本快照、三方计划、流式传输和显式接管。HTTP 发布要求同一目标分支同时只有一个发布进程，进程内可并行传输文件。
 - 同步计划升级至 v3。`ms-io sync plan hf://owner/model` 只读取 HF 源元数据，`ms-io sync PLAN ms://owner/copy` 在启动时选定目标和分支，进行三方比较。`sync status PLAN ms://owner/copy` 只读 MS 元数据与控制文件。MS 文件核验依赖 API 提供的大小与 SHA-256，删除摘要补算预算和强制复算选项。
 - 新计划重传 HF 普通 Git 文件。执行时在同一次读取中校验 Git 对象 ID、计算 SHA-256，并将摘要随批次写入锁，成功后写入清单。只有 HF LFS 文件参与按摘要跳过与去重。原 v1、v2 计划仍使用已固定的目标、动作、批次和预算。
 - `sync PLAN TARGET --dry-run` 只读预演目标动作、批次、冲突和首轮 HF 读取量，区分必读量与待协商的 LFS 对象。终端使用 Rich，重定向输出完整 JSON。
+- `--resume --dry-run` 校验原锁与已提交批次，只报告剩余工作量。预演分开报告 `ready` 和 `budget_status`，`sync status` 逐路径给出 `unverifiable_reasons`。
+- `EXTRA` 目标独有文件保留并在写入前阻断同步。冲突和建仓初始化的后续命令默认先预演。
 - `--create-private` 仅允许私有目标。遇到已有公开仓或内部可见仓会在列出文件前拒绝。新仓初始化、冲突与中断时按实际情况打印可复制的下一步命令，恢复和终止提示带已确认的锁 ID。
 - `sync status` 统一核对目标文件、锁和成功基线，文件有差异或无法核验时返回 2。同步与状态报告新增 `completed`，仅当文件一致、已记录本计划当前成功基线且无锁时为 true。
-- `sync plan` 与 `show` 在终端用 Rich 展示文件清单，重定向时保留原有制表符分隔的文件行。正式同步和状态查询仍在标准输出提供 JSON。
+- 单版本 `sync plan` 与 `show` 在终端用 Rich 展示文件清单，重定向时保留原有制表符分隔的文件行。正式同步和状态查询仍在标准输出提供 JSON。
 - v3 远端锁和成功记录保存目标起点、策略、批次数与执行摘要。目标分支有锁时阻止普通同步。使用原计划加 `--resume` 恢复，或加 `--abort` 终止并解锁。两者均可用 `--run-id` 核对持有者。终止保留已提交文件和成功基线。
 - 支持跨机文件级续传。核对已提交批次，重新确认完整 LFS 对象后复用，未传完的文件从头重传。已用两个独立私有测试仓验证协议和恢复行为。
 - 同步执行和恢复支持 `--transfer-budget`，可用整数字节或 K、M、G 限制包含重试的单次源内容读取量。按 1024 进位，支持 `1.5G`。报告区分传输准备、PUT 并发、发布请求和提交后等待。
