@@ -13,6 +13,7 @@ from .ms import ModelScope
 from .plan import SCHEMA_VERSION, outside_hash, validate_plan
 from .snapshot import (
     Snapshot,
+    TargetLocked,
     TargetOptions,
     bind_snapshot,
     bind_target,
@@ -26,6 +27,10 @@ from .transfer import Transfer
 # Keep the original 35.5 s total sleep allowance, limiting the longest
 # gap between branch observations to four seconds. Never retry the POST.
 POLL_DELAYS = (0, 0.5, 1, 2) + (4,) * 8
+
+
+class TargetInitialized(ValueError):
+    """The private repository exists, but publication has not started."""
 
 
 def check_sites(hf: HuggingFace, ms: ModelScope, plan: dict) -> None:
@@ -58,6 +63,7 @@ class Executor:
         self.hf = hf
         self.ms = ms
         self.current: Snapshot
+        self.write_pending = False
         self.workers = workers
         self.transfer_budget = transfer_budget
 
@@ -65,6 +71,7 @@ class Executor:
         """Only the remote checkpoint survives a previous run, including cancellation."""
         if not self.ms.headers:
             raise ValueError("同步写入需要 MODELSCOPE_API_TOKEN")
+        self.write_pending = False
         if recovery and self.options != TargetOptions(branch=self.options.branch):
             raise ValueError("恢复或终止时不能改动原同步策略")
         self.plan, self.current = bind_target(
@@ -203,6 +210,9 @@ class Executor:
         metrics.commit_bytes += len(
             canonical({"actions": actions, "commit_message": message})
         )
+        # A lost response may have changed the owner. Do not suggest recovery
+        # commands using the previous snapshot until reconciliation succeeds.
+        self.write_pending = True
         try:
             expected = self.ms.commit(self.branch, actions, message)
         except RemoteError as exc:
@@ -214,6 +224,7 @@ class Executor:
         sent = time.monotonic()
         try:
             self._reconcile(actions, label, marker, before, expected)
+            self.write_pending = False
         finally:
             metrics.commit_wait_seconds += time.monotonic() - sent
 
@@ -380,17 +391,23 @@ class Executor:
             or self.ms.head(self.branch, allow_missing=True) != self.current.head
         ):
             raise ValueError("不允许创建目标仓库")
+        self.write_pending = True
         self.ms.create_private(self.plan["policy"]["license"])
-        self.current = observe(self.ms, self.branch)
-        if self.current.head.visibility != "private":
-            raise ValueError("新建仓库权限不符，请先核对目标仓库")
+        self.current = observe(self.ms, self.branch, require_private=True)
+        self.write_pending = False
         if not self.current.tree:
             return
-        if self.original["schema_version"] != SCHEMA_VERSION or any(
-            path in TOOLS or selected(path, self.original["scope"])
+        legacy = self.original["schema_version"] != SCHEMA_VERSION
+        initialized = sorted(
+            path
             for path in self.current.tree
-        ):
-            raise ValueError("新建仓库含初始化内容，请先用 ms-io sync status 核对")
+            if legacy or path in TOOLS or selected(path, self.original["scope"])
+        )
+        if initialized:
+            raise TargetInitialized(
+                "私有仓库已创建。新建仓库含初始化内容，本次未写入同步文件或锁。请先核对 "
+                + "，".join(initialized)
+            )
         # Only excluded initialization files exist. Pin the actual initial
         # commit so that outside-scope changes are checked even after takeover.
         self.plan = bind_snapshot(self.ms, self.original, self.current, self.options)
@@ -403,10 +420,7 @@ class Executor:
         if resume or snap.control.lock:
             lock = self._require_lock(expected_run_id)
             if not resume:
-                raise ValueError(
-                    "目标分支已锁定。请先用 ms-io sync status 核对，确认旧进程已停止后"
-                    "用 --resume 恢复或用 --abort 终止"
-                )
+                raise TargetLocked(self.branch)
             self.completed = lock["completed"]
             self.transfer.git_sha256.update(lock.get("git_sha256", {}))
         elif snap.head.commit is None:

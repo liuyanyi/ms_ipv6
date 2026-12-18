@@ -3,7 +3,7 @@
 from collections import Counter
 
 from .ms import ModelScope
-from .snapshot import TargetOptions, bind_target, compare
+from .snapshot import TargetLocked, TargetOptions, bind_target, compare
 
 
 def _file(row: dict, replay: bool) -> dict:
@@ -39,7 +39,7 @@ def preview(
     """Project a validated source or legacy plan against one stable MS snapshot."""
     bound, snap = bind_target(ms, plan, options, recovery=False, preview=True)
     if snap.control.lock:
-        raise ValueError("目标分支已锁定，请用 ms-io sync status 核对文件与锁")
+        raise TargetLocked(snap.head.branch)
     hashes = snap.replay_digests(bound)
     replay = hashes is not None
     if replay:

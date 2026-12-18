@@ -15,9 +15,10 @@ from loguru import logger
 from modelscope_hub import HubError
 
 from . import __version__
-from .console import show_preview
+from .console import console, show_preview
 from .download.downloader import ModelScopeDownloader
 from .download.plan import repository_id, show_plan
+from .guidance import NextSteps
 from .plans import read_plan
 from .sync import plan as sync_plan
 from .sync.execute import Executor, check_sites
@@ -286,6 +287,65 @@ def _validate_options(
             parser.error("--abort 只移除锁，不接受并发或传输预算选项")
 
 
+def _run_sync(
+    args: argparse.Namespace, client: httpx.Client, ms: ModelScope, plan: dict
+) -> dict | None:
+    """Keep a preview independent of writer credentials and transfer setup."""
+    options = TargetOptions(
+        branch=args.target_revision,
+        overwrite=args.overwrite_path,
+        create_private=args.create_private,
+        license_id=args.license_id,
+        allow_batches=args.allow_batches,
+    )
+    executor = None
+    try:
+        if args.dry_run:
+            result = preview(ms, plan, options, transfer_budget=args.transfer_budget)
+            show_preview(result, verbose=args.verbose)
+            if not result["ready"]:
+                if result["summary"]["conflicts"] or result["needs_allow_batches"]:
+                    NextSteps(args, result["target"]["branch"]).review(
+                        result["files"], batches=result["needs_allow_batches"]
+                    )
+                raise SystemExit(2)
+            return None
+        hf = HuggingFace(client, plan["source"]["uri"])
+        executor = Executor(
+            hf,
+            ms,
+            plan,
+            workers=args.workers or 1,
+            transfer_budget=args.transfer_budget,
+            options=options,
+        )
+        if args.abort:
+            print(json.dumps(executor.abort(expected_run_id=args.run_id)))
+            return None
+        return executor.run(resume=args.resume, expected_run_id=args.run_id)
+    except (ValueError, OSError, KeyboardInterrupt) as error:
+        # A small batch may read HF before its first remote write.
+        transfer = getattr(executor, "transfer", None)
+        if transfer is not None and (
+            transfer.metrics.commit_count or transfer.metrics.transfer_reserved_bytes
+        ):
+            partial = {
+                "plan_id": plan["plan_id"],
+                "incomplete": True,
+                "completed": False,
+                **transfer.metrics.report(),
+            }
+            print(json.dumps(partial), file=sys.stderr)
+        interrupted = isinstance(error, KeyboardInterrupt)
+        console(stderr=True).print(
+            "同步已中断" if interrupted else f"sync 失败 {error}",
+            style="bold red",
+            soft_wrap=True,
+        )
+        NextSteps(args).failure(error, executor)
+        raise SystemExit(130 if interrupted else 1) from None
+
+
 def _sync(args: argparse.Namespace) -> None:
     """Keep planning, execution and read-only checks separate."""
     with httpx.Client(timeout=args.timeout) as client:
@@ -305,13 +365,17 @@ def _sync(args: argparse.Namespace) -> None:
                 encoding="utf-8",
             )
             sync_plan.show(result)
-            print("同步计划已保存", output)
+            console().print(
+                "同步计划已保存", str(output), style="green", soft_wrap=True
+            )
             return
 
         plan = sync_plan.validate_plan(read_plan(args.plan_file))
         if plan["schema_version"] == sync_plan.SCHEMA_VERSION:
             if args.target is None:
-                print("请在同步计划后指定目标仓库 ms://owner/repo", file=sys.stderr)
+                console(stderr=True).print(
+                    "请在同步计划后指定目标仓库 ms://owner/repo", style="red"
+                )
                 raise SystemExit(2)
             target = args.target
         else:
@@ -320,57 +384,15 @@ def _sync(args: argparse.Namespace) -> None:
             target = plan["target"]["uri"]
         ms = ModelScope(client, target)
         if args.operation == "run":
-            options = TargetOptions(
-                branch=args.target_revision,
-                overwrite=args.overwrite_path,
-                create_private=args.create_private,
-                license_id=args.license_id,
-                allow_batches=args.allow_batches,
-            )
-            if args.dry_run:
-                result = preview(
-                    ms, plan, options, transfer_budget=args.transfer_budget
-                )
-                show_preview(result, verbose=args.verbose)
-                if not result["ready"]:
-                    raise SystemExit(2)
+            report = _run_sync(args, client, ms, plan)
+            if report is None:
                 return
-            hf = HuggingFace(client, plan["source"]["uri"])
-            executor = Executor(
-                hf,
-                ms,
-                plan,
-                workers=args.workers or 1,
-                transfer_budget=args.transfer_budget,
-                options=options,
-            )
-            try:
-                if args.abort:
-                    print(json.dumps(executor.abort(expected_run_id=args.run_id)))
-                    return
-                report = executor.run(resume=args.resume, expected_run_id=args.run_id)
-            except (ValueError, OSError, KeyboardInterrupt) as error:
-                # A small batch may read HF before its first remote write.
-                transfer = getattr(executor, "transfer", None)
-                if transfer is not None and (
-                    transfer.metrics.commit_count
-                    or transfer.metrics.transfer_reserved_bytes
-                ):
-                    partial = {
-                        "plan_id": plan["plan_id"],
-                        "incomplete": True,
-                        "completed": False,
-                        **transfer.metrics.report(),
-                    }
-                    print(json.dumps(partial), file=sys.stderr)
-                if isinstance(error, KeyboardInterrupt):
-                    raise SystemExit(130) from None
-                raise
         else:
             if "target" in plan:
                 check_sites(HuggingFace(client, plan["source"]["uri"]), ms, plan)
             report = inspect_target(ms, plan, branch=args.target_revision)
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        NextSteps(args, report["target"]["branch"]).report(report)
         if not report["verified"]:
             raise SystemExit(2)
 
@@ -442,7 +464,9 @@ def main() -> None:
             else:
                 _sync(args)
         except (ValueError, OSError) as e:
-            print(f"{args.command} 失败 {e}", file=sys.stderr)
+            console(stderr=True).print(
+                f"{args.command} 失败 {e}", style="bold red", soft_wrap=True
+            )
             raise SystemExit(1) from None
 
 

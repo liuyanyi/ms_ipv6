@@ -45,6 +45,7 @@ class Hub:
         self.hf_metadata = {}
         self.visibility = 1
         self.exists = True
+        self.branches = ["master"]
         self.commits = []
         self.update({})
         self.fail = None
@@ -143,7 +144,9 @@ class Hub:
         if path.endswith("/revisions"):
             data = {
                 "RevisionMap": {
-                    "Branches": [{"Revision": "master", "Sha": self.head}],
+                    "Branches": [
+                        {"Revision": name, "Sha": self.head} for name in self.branches
+                    ],
                     "Tags": [{"Revision": "v0", "Sha": self.head}],
                 }
             }
@@ -188,7 +191,7 @@ class Hub:
                     }
                 }
             data = {"objects": [obj]}
-        elif path.endswith("/commit/master"):
+        elif any(path.endswith("/commit/" + name) for name in self.branches):
             assert r.method == "POST"
             payload = json.loads(r.content)
             label = payload["commit_message"].split(" ")[1]

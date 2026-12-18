@@ -59,6 +59,21 @@ class Snapshot:
         )
 
 
+class TargetLocked(ValueError):
+    """Expose the observed branch without treating its owner as a valid match."""
+
+    def __init__(self, branch: str):
+        self.branch = branch
+        super().__init__(
+            "目标分支已锁定。请先用 ms-io sync status 核对，确认旧进程已停止后"
+            "用 --resume 恢复或用 --abort 终止"
+        )
+
+
+class TargetMissing(ValueError):
+    """An authenticated lookup confirmed the target does not exist."""
+
+
 def observe(
     ms: ModelScope,
     branch: str | None,
@@ -133,7 +148,7 @@ def bind_snapshot(
     source = plan["source"]
     missing = start.head.commit is None
     if missing and not options.create_private:
-        raise ValueError("目标仓库不存在，需要新建私有仓库时请使用 --create-private")
+        raise TargetMissing("目标仓库不存在，需要新建私有仓库时请使用 --create-private")
     license_id = (
         options.license_id if options.license_id is not None else plan["license"]
     )
@@ -224,10 +239,7 @@ def bind_target(
     )
     if snap.control.lock:
         if not recovery:
-            raise ValueError(
-                "目标分支已锁定。请先用 ms-io sync status 核对，确认旧进程已停止后"
-                "用 --resume 恢复或用 --abort 终止"
-            )
+            raise TargetLocked(snap.head.branch)
         restored = _restore(ms, plan, snap)
         if restored is None:
             raise ValueError("其他计划持锁，或锁与当前目标仓库、分支或可见性不符")

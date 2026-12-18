@@ -17,6 +17,20 @@ from .model import File, hex_id
 from .ms import ModelScope
 
 
+class AdoptionConflict(ValueError):
+    """First adoption proved a same-size regular file has different content."""
+
+    def __init__(self, path: str):
+        self.path = path
+        super().__init__(
+            f"首次接管发现目标内容不同 {path}，请核对后终止同步。确认覆盖时用 --overwrite-path 指定该路径"
+        )
+
+
+class BudgetExceeded(ValueError):
+    """A whole-file reservation would exceed the reader's budget."""
+
+
 @dataclass
 class Metrics:
     """Payload counters. Network protocol and base64 overhead are separate."""
@@ -104,7 +118,7 @@ class Transfer:
         with self.mutex:
             total = self.metrics.transfer_reserved_bytes + size
             if self.transfer_budget is not None and total > self.transfer_budget:
-                raise ValueError(
+                raise BudgetExceeded(
                     f"本次传输预算不足，下一次尝试累计需 {total} 字节，"
                     f"上限 {self.transfer_budget} 字节。请先用 ms-io sync status 核对文件和锁"
                 )
@@ -208,9 +222,7 @@ class Transfer:
         with SpooledTemporaryFile(max_size=MAX_BODY, mode="w+b") as staged:
             f = self._read_git(path, File(**row["source"]), staged)
             if row.get("require_match") and f.sha256 != row["target"]["sha256"]:
-                raise ValueError(
-                    f"首次接管发现目标内容不同 {path}，请核对后终止同步。确认覆盖时用 --overwrite-path 指定该路径"
-                )
+                raise AdoptionConflict(path)
             self.git_sha256[path] = hex_id(f.sha256)
             if row["storage"] == "git":
                 staged.seek(0)
