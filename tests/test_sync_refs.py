@@ -1,13 +1,15 @@
 """Branch discovery, publication checks and timing with no network access."""
 
 import base64
+import hashlib
 import json
+import zlib
 
 import httpx
 import pytest
 
 from ms_io.sync.execute import Executor
-from ms_io.sync.git_refs import ADVERTISEMENT
+from ms_io.sync.git_refs import ADVERTISEMENT, EMPTY_COMMIT, GitRefs, _create_request
 from ms_io.sync.http import RemoteError
 from ms_io.sync.model import LOCK
 from ms_io.sync.ms import ModelScope
@@ -295,3 +297,75 @@ def test_stale_tip_timeout_includes_backoff_without_resubmitting(peer, monkeypat
     assert metrics["commit_sleep_seconds"] == metrics["commit_wait_seconds"] == 35.5
     assert metrics["commit_polls"] == metrics["commit_stale_polls"] == 12
     assert len(hub.commits) == 1 and LOCK in hub.files()
+
+
+@pytest.mark.parametrize("branch", ["gb202", "gpu/测试"])
+def test_create_only_branch_pack(branch):
+    """Independently unpack the exact command and two parentless bootstrap objects."""
+    body = _create_request(branch)
+    end = int(body[:4], 16)
+    assert body[4:end] == (
+        b"0" * 40
+        + b" "
+        + EMPTY_COMMIT.encode()
+        + b" refs/heads/"
+        + branch.encode()
+        + b"\0 report-status\n"
+    )
+    assert body[end : end + 4] == b"0000"
+    pack = body[end + 4 :]
+    assert pack[:12] == b"PACK\0\0\0\2\0\0\0\2"
+    assert hashlib.sha1(pack[:-20], usedforsecurity=False).digest() == pack[-20:]
+    data = pack[12:-20]
+    for kind, name, oid in (
+        (1, "commit", "4098d44ef1dd9bf3f153ea86ba6a8a8197f9c726"),
+        (2, "tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+    ):
+        b, data = data[0], data[1:]
+        assert (b >> 4) & 7 == kind
+        size, shift = b & 15, 4
+        while b & 128:
+            b, data = data[0], data[1:]
+            size += (b & 127) << shift
+            shift += 7
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(data)
+        assert inflater.eof and len(raw) == size
+        data = inflater.unused_data
+        full = f"{name} {size}\0".encode() + raw
+        assert hashlib.sha1(full, usedforsecurity=False).hexdigest() == oid
+        assert b"parent " not in raw
+        if name == "tree":
+            assert raw == b""
+    assert not data
+
+
+def test_branch_prefix_and_empty_inventory_rejected():
+    with pytest.raises(ValueError, match="清单"):
+        GitRefs().check_new("x")
+    with pytest.raises(ValueError, match="冲突"):
+        GitRefs(branches={"x/y": "a" * 40}).check_new("x")
+
+
+def test_branch_writes_require_a_verified_site_and_credentials(peer, monkeypatch):
+    hub, client = peer
+    _, ms = hub.connect(client)
+    with pytest.raises(ValueError, match="站点"):
+        ms.create_branch("gb202")
+    monkeypatch.setattr("ms_io.sync.ms.GIT_REF_SITES", {ms.site})
+    monkeypatch.delenv("MODELSCOPE_API_TOKEN")
+    _, anonymous = hub.connect(client)
+    with pytest.raises(ValueError, match="MODELSCOPE_API_TOKEN"):
+        anonymous.create_branch("gb202")
+    assert not hub.requests
+
+
+def test_pending_branch_is_not_an_actual_head(peer, monkeypatch):
+    hub, client = peer
+    _, ms = hub.connect(client)
+    use_git(hub, monkeypatch, lambda: current(hub))
+    proposal = ms.branch_start("gb202")
+    assert proposal.initial_head.commit == EMPTY_COMMIT and not proposal.new_repo
+    with pytest.raises(ValueError, match="不存在"):
+        ms.head("gb202")
+    assert all(r.method == "GET" for r in hub.requests)

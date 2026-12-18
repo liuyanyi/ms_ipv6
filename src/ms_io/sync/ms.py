@@ -5,12 +5,13 @@ import json
 import os
 import threading
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from urllib.parse import quote, urlencode
 
 import httpx
 
 from ..plans import canonical, parse_json
-from .git_refs import branch_tips
+from .git_refs import EMPTY_COMMIT, check_name, create_empty_branch, discover
 from .http import RemoteError, Site, origin, unwrap
 from .model import (
     File,
@@ -100,7 +101,7 @@ def parse_offer(data: dict, sha: str, size: int) -> str | None:
 def model_branches(site: Site, repo: str) -> dict[str, str]:
     """Resolve branch tips using the same endpoint and credentials as the model API."""
     if site.site in GIT_REF_SITES:
-        return branch_tips(site, repo)
+        return discover(site, repo).branches
     data = unwrap(site.api("/api/v1/models/" + quote(repo) + "/revisions")[0])
     if not isinstance(data, dict):
         raise ValueError("ModelScope 响应缺少数据对象")
@@ -132,6 +133,90 @@ def resolve_model_branch(site: Site, repo: str, name: str) -> str:
     return commit
 
 
+class EmptyAfterAbort(ValueError):
+    """An ambiguous null root. Only a verified parent lock can disambiguate it."""
+
+    def __init__(self, parent: str, plan_id: str):
+        self.parent = hex_id(parent, 40)
+        self.plan_id = hex_id(plan_id)
+        super().__init__("无法核验终止同步后的空目录")
+
+
+def _directory_entries(
+    data: dict, commit: str, root: str, *, verify_abort: bool
+) -> list:
+    """Return a complete page or fail closed on an ambiguous MS directory."""
+    entries = data.get("Files")
+    latest = data.get("LatestCommitter")
+    # MS returns Files=null for both missing paths and an empty Git root.
+    # The canonical root needs no parent lookup. An abort needs a verified lock.
+    if commit == EMPTY_COMMIT:
+        if (
+            root
+            or "Files" not in data
+            or entries not in (None, [])
+            or not isinstance(latest, dict)
+            or latest.get("ShortId") != EMPTY_COMMIT[:8]
+            or latest.get("Id") not in (None, "", commit)
+        ):
+            raise ValueError("无法核验新分支的空起点")
+        entries = []
+    null_root = "Files" in data and entries is None and not root and verify_abort
+    count = len(entries) if isinstance(entries, list) else 0
+    if (
+        count >= DIRECTORY_LIMIT
+        or any(
+            data.get(k) for k in ("HasMore", "NextPage", "Truncated", "NextPageToken")
+        )
+        or any(k in data and data[k] != count for k in ("Total", "TotalCount"))
+    ):
+        raise ValueError("ModelScope 目录响应不完整或已截断")
+    if null_root and isinstance(latest, dict):
+        parents = latest.get("ParentIds")
+        message = latest.get("Message")
+        if (
+            latest.get("ShortId") == commit[:8]
+            and latest.get("Id") in (None, "", commit)
+            and isinstance(parents, list)
+            and len(parents) == 1
+            and parents[0] != commit
+            and isinstance(message, str)
+            and message.startswith("ms-io abort ")
+        ):
+            raise EmptyAfterAbort(parents[0], message.removeprefix("ms-io abort "))
+    if not isinstance(entries, list):
+        raise ValueError("ModelScope 目录响应不完整或已截断")
+    if root == ".sync" and not entries:
+        raise ValueError("无法确认空 .sync/ 目录的归属")
+    if (
+        isinstance(latest, dict)
+        and isinstance(latest.get("ShortId"), str)
+        and latest.get("ShortId")
+        and not root
+        and not commit.startswith(latest["ShortId"])
+    ):
+        raise ValueError("ModelScope 清单版本不匹配")
+    return entries
+
+
+@dataclass(frozen=True)
+class NewBranch:
+    """An explicitly named missing branch. Never treat this as an observed head."""
+
+    name: str
+    visibility: str
+    new_repo: bool = False
+
+    def __post_init__(self) -> None:
+        check_name(self.name)
+        if self.new_repo and self.name.startswith("master/"):
+            raise ValueError("目标分支路径与新仓的默认分支 master 冲突")
+
+    @property
+    def initial_head(self) -> Head:
+        return Head(self.name, self.visibility, EMPTY_COMMIT)
+
+
 class ModelScope(Site):
     """Read fixed snapshots and write to one explicitly selected repository."""
 
@@ -160,8 +245,28 @@ class ModelScope(Site):
             raise ValueError("ModelScope 响应缺少数据对象")
         return data
 
+    @property
+    def supports_branch_creation(self) -> bool:
+        return self.site in GIT_REF_SITES
+
     def head(self, branch: str | None = None, *, allow_missing: bool = False) -> Head:
         """Resolve only actual branches. Do not infer absence from a generic 404."""
+        start = self.branch_start(branch, allow_missing=allow_missing)
+        if isinstance(start, NewBranch):
+            raise ValueError(
+                f"目标分支 {branch} 不存在。请用 ms-io branches {self.uri} 核对"
+            )
+        return start
+
+    def branch_start(
+        self,
+        branch: str | None,
+        *,
+        allow_missing: bool = False,
+    ) -> Head | NewBranch:
+        """Only explicit branch names on verified sites can request creation."""
+        if branch is not None:
+            revision(branch)
         try:
             info = self._data(self.base)
         except RemoteError as e:
@@ -171,6 +276,10 @@ class ModelScope(Site):
                 and e.status == 404
                 and e.code == 10010205001
             ):
+                if branch and branch != "master":
+                    if not self.supports_branch_creation:
+                        raise ValueError("此站点新仓只支持默认的 master 分支") from None
+                    return NewBranch(branch, "private", new_repo=True)
                 return Head(branch or "master", "private", None)
             raise
         if info.get("IsAccessible") is False:
@@ -178,15 +287,26 @@ class ModelScope(Site):
         visibility = info.get("Visibility")
         if type(visibility) is not int or visibility not in (1, 3, 5):
             raise ValueError("目标可见性未知")
-        name = revision(
-            branch
-            if branch is not None
-            else info.get("DefaultBranch") or info.get("Revision")
-        )
-        commit = resolve_model_branch(self, self.repo, name)
-        return Head(
-            name, {1: "private", 3: "internal", 5: "public"}[visibility], commit
-        )
+        access = {1: "private", 3: "internal", 5: "public"}[visibility]
+        default = info.get("DefaultBranch") or info.get("Revision")
+        name = revision(branch if branch is not None else default)
+        if self.supports_branch_creation and branch is not None:
+            refs = discover(self, self.repo)
+            if name not in refs.branches:
+                if revision(default) not in refs.branches:
+                    raise ValueError("无法确认默认分支，禁止创建目标分支")
+                refs.check_new(name)
+                return NewBranch(name, access)
+            commit = refs.branches[name]
+        else:
+            commit = resolve_model_branch(self, self.repo, name)
+        return Head(name, access, commit)
+
+    def create_branch(self, name: str) -> None:
+        """Never attempt a write on a site whose branch protocol is unknown."""
+        if not self.supports_branch_creation:
+            raise ValueError("此站点未支持自动创建目标分支")
+        create_empty_branch(self, self.repo, name)
 
     def branches(self) -> dict[str, str]:
         """Read the same branch tips used by downloads and publication guards."""
@@ -204,33 +324,9 @@ class ModelScope(Site):
             if root:
                 params["Root"] = root
             data = self._data(self.base + "/repo/files?" + urlencode(params))
-            entries = data.get("Files")
-            if (
-                not isinstance(entries, list)
-                or len(entries) >= DIRECTORY_LIMIT
-                or (
-                    any(
-                        data.get(k)
-                        for k in ("HasMore", "NextPage", "Truncated", "NextPageToken")
-                    )
-                    or any(
-                        k in data and data[k] != len(entries)
-                        for k in ("Total", "TotalCount")
-                    )
-                )
-            ):
-                raise ValueError("ModelScope 目录响应不完整或已截断")
-            latest = data.get("LatestCommitter")
-            if root == ".sync" and not entries:
-                raise ValueError("无法确认空 .sync/ 目录的归属")
-            if (
-                isinstance(latest, dict)
-                and isinstance(latest.get("ShortId"), str)
-                and latest.get("ShortId")
-                and not root
-                and not commit.startswith(latest["ShortId"])
-            ):
-                raise ValueError("ModelScope 清单版本不匹配")
+            entries = _directory_entries(
+                data, commit, root, verify_abort=self.supports_branch_creation
+            )
             for item in entries:
                 if not isinstance(item, dict):
                     raise ValueError("无效目录项")
