@@ -699,7 +699,7 @@ def show(plan: dict, *, compact: bool = False) -> None:
             line("MS 目标分支独立选择。省略 --target-revision 将使用 MS 默认分支。")
         elif not any(f["source"]["storage"] == "lfs" for f in plan["files"]):
             line(
-                "当前范围未发现 LFS 文件。可用 sync plan --all-branches 规划全部分支。",
+                "当前范围未发现 LFS 文件。重新运行 sync plan 默认规划全部分支。",
                 style="yellow",
             )
         if compact:

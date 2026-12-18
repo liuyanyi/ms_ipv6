@@ -65,7 +65,7 @@ def test_redirected_output_keeps_json_and_tsv_with_forced_color(
 ):
     monkeypatch.setenv("FORCE_COLOR", "1")
     path = str(tmp_path / "plan.json")
-    plan_text = cli("sync", "plan", SOURCE, "-o", path)
+    plan_text = cli("sync", "plan", SOURCE, "--revision", "main", "-o", path)
     assert "\x1b" not in plan_text
     assert "UNKNOWN\tlfs\t3\ta.bin\t\n" in cli("show", path)
     plan_id = read_plan(path)["plan_id"]

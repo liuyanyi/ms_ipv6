@@ -11,6 +11,7 @@ from ms_io.console import show_branch_interruption, show_branch_report
 from ms_io.plans import read_plan
 from ms_io.sync.execute import Executor
 from ms_io.sync.model import LOCK, STATE, TOOLS
+from ms_io.sync.snapshot import plan_from_hf
 from ms_io.sync.transfer import Transfer
 
 from .hub import SOURCE, SOURCE_SHA, TARGET, GitPeer
@@ -27,7 +28,7 @@ def batch(peer, cli, tmp_path, monkeypatch):
     }
     hub.hf_branches = {"gb202": "b" * 40, "source": "c" * 40}
     hub.hf_metadata = {"cardData": {"license": "apache-2.0"}}
-    cli("sync", "plan", SOURCE, "--all-branches", "-o", "all.json")
+    cli("sync", "plan", SOURCE, "-o", "all.json")
     hub.requests.clear()
     monkeypatch.setattr("ms_io.sync.ms.GIT_REF_SITES", {"https://ms.test"})
     git = GitPeer(hub, ("gb202", "source"))
@@ -38,6 +39,26 @@ def batch(peer, cli, tmp_path, monkeypatch):
 def report(cli, *flags, code=0, command="run", path="all.json"):
     args = ("sync", "status") if command == "status" else ("sync",)
     return json.loads(cli(*args, path, TARGET, *flags, exit_code=code))
+
+
+def test_preexisting_default_v3_plan_never_expands_to_other_branches(
+    batch, cli, peer, tmp_path
+):
+    hub, client = peer
+    hf, _ = hub.connect(client)
+    old = plan_from_hf(hf)
+    assert old["schema_version"] == 3 and old["source"]["revision"] is None
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps(old), encoding="utf8")
+    hub.requests.clear()
+    dry = report(cli, "--dry-run", path=str(path))
+    assert dry["target"]["branch"] == "master" and "branches" not in dry
+    assert report(cli, path=str(path))["completed"]
+    assert report(cli, command="status", path=str(path))["completed"]
+    assert set(hub.branches) == {"master"} and not batch.pushes
+    assert not any(
+        r.url.host == "hf.test" and r.url.path.startswith("/api/") for r in hub.requests
+    )
 
 
 def test_one_shot_dry_run_sync_check_and_replay(batch, cli, monkeypatch):
@@ -66,12 +87,14 @@ def test_one_shot_dry_run_sync_check_and_replay(batch, cli, monkeypatch):
     assert all(r.method == "GET" and r.url.host == "ms.test" for r in hub.requests)
     assert not batch.pushes and hub.head == previous
     hub.requests.clear()
-    hub.hf_branches = {"source": SOURCE_SHA}
+    # Only the reviewed plan matters once the HF branch list has moved.
+    hub.hf_branches = {"source": SOURCE_SHA, "new-hardware": "b" * 40}
     result = report(cli, "--workers", "3", "--transfer-budget", "20")
     assert (
         result["completed"] and result["verified"] and result["summary"]["matched"] == 5
     )
     assert not result["pending_branches"] and not result["repository_created"]
+    assert "new-hardware" not in hub.branches
     assert result["plan_id"] == plan["plan_id"]
     assert [b["branch_created"] for b in result["branches"]] == [False, True, True]
     assert [b["plan_id"] for b in result["branches"]] == [
@@ -337,7 +360,7 @@ def test_mapping_is_not_an_execution_time_redirect(batch, cli):
     assert report(cli, "--branch", "gb202", command="status", path="mapped.json")[
         "completed"
     ]
-    cli("sync", "plan", SOURCE, "-o", "one.json")
+    cli("sync", "plan", SOURCE, "--revision", "main", "-o", "one.json")
     cli("sync", "one.json", TARGET, "--branch", "main", exit_code=1)
     cli("sync", "status", "one.json", TARGET, "--branch", "main", exit_code=1)
 
@@ -380,7 +403,7 @@ def test_missing_or_mixed_license_cannot_inherit_first_branch_even_for_selection
         return old(req)
 
     hub.fail = license
-    cli("sync", "plan", SOURCE, "--all-branches", "-o", "mixed.json")
+    cli("sync", "plan", SOURCE, "-o", "mixed.json")
     assert read_plan("mixed.json")["license"] is None
     hub.requests.clear()
     hub.exists = False

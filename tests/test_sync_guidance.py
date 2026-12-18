@@ -18,7 +18,7 @@ def model(cli, tmp_path):
     def create(*patterns):
         path = str(tmp_path / "test model.json")
         filters = [item for p in patterns for item in ("--allow-pattern", p)]
-        cli("sync", "plan", SOURCE, *filters, "-o", path)
+        cli("sync", "plan", SOURCE, "--revision", "main", *filters, "-o", path)
         return path
 
     return create
@@ -169,7 +169,7 @@ def test_matching_status_offers_recovery_foreign_and_stale_locks_do_not(
     refused = cli(*args, exit_code=1, capture=True)
     assert commands(refused.err) == [status]
     other = str(tmp_path / "another plan.json")
-    cli("sync", "plan", SOURCE, "-o", other)
+    cli("sync", "plan", SOURCE, "--revision", "main", "-o", other)
     foreign = cli(
         "sync",
         "status",

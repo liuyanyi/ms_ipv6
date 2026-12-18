@@ -91,7 +91,17 @@ def test_completed_requires_verification_success_record_and_no_lock(
     hub, _ = peer
     path = str(tmp_path / "lfs.json")
     hub.update({"a.bin": hub.hf[hub.ref]["a.bin"]})
-    cli("sync", "plan", SOURCE, "--allow-pattern", "a.bin", "-o", path)
+    cli(
+        "sync",
+        "plan",
+        SOURCE,
+        "--revision",
+        "main",
+        "--allow-pattern",
+        "a.bin",
+        "-o",
+        path,
+    )
     unrecorded = json.loads(cli("sync", "status", path, TARGET))
     assert unrecorded["verified"] and unrecorded["lock"] is None
     assert not unrecorded["baseline_recorded"] and unrecorded["completed"] is False
@@ -153,7 +163,17 @@ def test_missing_repo_requires_explicit_creation_then_license_only_at_execution(
     hub.exists = False
     hub.hf_metadata = {"cardData": {"license": ["mit", "apache-2.0"]}}
     path = str(tmp_path / "portable.json")
-    cli("sync", "plan", SOURCE, "--allow-pattern", "LICENSE", "-o", path)
+    cli(
+        "sync",
+        "plan",
+        SOURCE,
+        "--revision",
+        "main",
+        "--allow-pattern",
+        "LICENSE",
+        "-o",
+        path,
+    )
     saved = read_plan(path)
     hub.requests.clear()
     with monkeypatch.context() as environment:
@@ -194,7 +214,17 @@ def test_missing_repo_requires_explicit_creation_then_license_only_at_execution(
 def test_cli_selects_ms_at_run_and_never_refreshes_hf_metadata(peer, tmp_path, cli):
     hub, _ = peer
     path = str(tmp_path / "pin.json")
-    cli("sync", "plan", SOURCE, "--allow-pattern", "LICENSE", "-o", path)
+    cli(
+        "sync",
+        "plan",
+        SOURCE,
+        "--revision",
+        "main",
+        "--allow-pattern",
+        "LICENSE",
+        "-o",
+        path,
+    )
     saved = read_plan(path)
     hub.ref = "b" * 40
     hub.hf[hub.ref] = {"LICENSE": b"different revision"}
@@ -251,6 +281,9 @@ def test_sync_default_output_separates_plans_and_reports_filename(
     output = cli("sync", "plan", SOURCE)
     (path,) = tmp_path.glob("sync__*.json")
     plan = read_plan(str(path))
+    assert plan["schema_version"] == 4 and plan["summary"]["branches"] == 1
+    assert plan["branches"][0]["source_branch"] == "main"
+    assert plan["branches"][0]["target_branch"] == "master"
     assert path.name == f"sync__test__model__{plan['plan_id'][:12]}.json"
     assert path.name in output
     assert plan["plan_id"] in cli("show", path.name)
@@ -310,7 +343,7 @@ def test_budget_applies_to_the_whole_file_before_source_read(
 def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, cli, capsys):
     hub, _ = peer
     path = str(tmp_path / "sync.json")
-    cli("sync", "plan", SOURCE, "-o", path)
+    cli("sync", "plan", SOURCE, "--revision", "main", "-o", path)
     plan = read_plan(path)
     assert plan["kind"] == "sync" and plan["schema_version"] == 3
     assert not any(
@@ -379,7 +412,7 @@ def test_cli_json_round_trip_and_failure_codes(peer, tmp_path, cli, capsys):
 def test_status_checks_file_contents_without_model_reads(peer, tmp_path, cli):
     hub, _ = peer
     path = str(tmp_path / "sync.json")
-    cli("sync", "plan", SOURCE, "-o", path)
+    cli("sync", "plan", SOURCE, "--revision", "main", "-o", path)
     cli("sync", path, TARGET)
     hub.requests.clear()
     hub.no_digest = {"LICENSE"}
@@ -410,7 +443,7 @@ def test_cli_abort_unlocks_for_new_plan_and_rejects_stale_recovery(
 ):
     hub, _ = peer
     path = str(tmp_path / "sync.json")
-    cli("sync", "plan", SOURCE, "-o", path)
+    cli("sync", "plan", SOURCE, "--revision", "main", "-o", path)
     with pytest.raises(SystemExit, match="1"):
         cli("sync", path, TARGET, "--transfer-budget", "0")
     capsys.readouterr()
@@ -424,7 +457,17 @@ def test_cli_abort_unlocks_for_new_plan_and_rejects_stale_recovery(
     assert "incomplete" not in err
     # Planning another source scope requires no access to the locked destination.
     second = str(tmp_path / "other.json")
-    cli("sync", "plan", SOURCE, "--allow-pattern", "LICENSE", "-o", second)
+    cli(
+        "sync",
+        "plan",
+        SOURCE,
+        "--revision",
+        "main",
+        "--allow-pattern",
+        "LICENSE",
+        "-o",
+        second,
+    )
     status = json.loads(cli("sync", "status", second, TARGET, exit_code=2))
     assert not status["lock"]["matches_plan"]
     for flag in ("--resume", "--abort"):
@@ -465,7 +508,7 @@ def test_cli_rejects_mixed_modes_and_wrong_plan_types_before_io(
 ):
     hub, _ = peer
     path = str(tmp_path / "sync.json")
-    cli("sync", "plan", SOURCE, "-o", path)
+    cli("sync", "plan", SOURCE, "--revision", "main", "-o", path)
     legacy = tmp_path / "old.json"
     legacy.write_text('{"version":1,"files":[]}', encoding="utf8")
     folder = tmp_path / "downloads"
@@ -523,7 +566,17 @@ def test_cli_interrupted_small_read_restarts_without_resume(
 ):
     hub, _ = peer
     path = str(tmp_path / "small.json")
-    cli("sync", "plan", SOURCE, "--allow-pattern", "LICENSE", "-o", path)
+    cli(
+        "sync",
+        "plan",
+        SOURCE,
+        "--revision",
+        "main",
+        "--allow-pattern",
+        "LICENSE",
+        "-o",
+        path,
+    )
 
     def stop(request):
         if "/resolve/" in request.url.path:

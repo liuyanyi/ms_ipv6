@@ -26,7 +26,7 @@ def target(peer, cli, tmp_path, monkeypatch):
     hub.update({"private-note.txt": b"keep", STATE: b"foreign", LOCK: b"busy master"})
     hub.hf_metadata = {"cardData": {"license": "apache-2.0"}}
     path = str(tmp_path / "plan.json")
-    cli("sync", "plan", SOURCE, "-o", path)
+    cli("sync", "plan", SOURCE, "--revision", "main", "-o", path)
     hub.requests.clear()
     monkeypatch.setattr("ms_io.sync.ms.GIT_REF_SITES", {"https://ms.test"})
     git = GitPeer(hub)
@@ -139,7 +139,17 @@ def test_budget_can_stop_after_creating_branch_before_first_model_commit(
 ):
     git, args = target
     plan = str(tmp_path / "config.json")
-    cli("sync", "plan", SOURCE, "--allow-pattern", "LICENSE", "-o", plan)
+    cli(
+        "sync",
+        "plan",
+        SOURCE,
+        "--revision",
+        "main",
+        "--allow-pattern",
+        "LICENSE",
+        "-o",
+        plan,
+    )
     git.hub.requests.clear()
     args = (plan, *args[1:])
     failure = cli("sync", *args, "--transfer-budget", "0", exit_code=1, capture=True)

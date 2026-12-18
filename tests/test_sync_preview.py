@@ -28,7 +28,7 @@ def assert_metadata_only(hub):
 def planned(peer, tmp_path, cli):
     hub, _ = peer
     path = str(tmp_path / "model.json")
-    cli("sync", "plan", SOURCE, "-o", path)
+    cli("sync", "plan", SOURCE, "--revision", hub.ref, "-o", path)
     hub.requests.clear()
     return path
 
@@ -116,7 +116,7 @@ def test_preview_after_success_distinguishes_replay_and_replan(
     hub, _ = peer
     synced = json.loads(cli("sync", planned, TARGET))
     fresh = str(tmp_path / "fresh.json")
-    cli("sync", "plan", SOURCE, "-o", fresh)
+    cli("sync", "plan", SOURCE, "--revision", hub.ref, "-o", fresh)
     hub.requests.clear()
     replay = json.loads(
         cli("sync", planned, TARGET, "--dry-run", "--transfer-budget", "0")
@@ -312,7 +312,7 @@ def test_resume_preview_counts_only_pending_batches_and_keeps_owner(
         "05.bin": b"later",
     }
     path = str(tmp_path / "multi.json")
-    cli("sync", "plan", SOURCE, "-o", path)
+    cli("sync", "plan", SOURCE, "--revision", hub.ref, "-o", path)
     args = ("sync", path, TARGET, "--target-revision", "stage/gpu")
     cli(*args, "--allow-batches", "--transfer-budget", "5", exit_code=1)
     before = hub.files("stage/gpu")
@@ -375,7 +375,7 @@ def test_resume_preview_requires_matching_plan_and_no_policy_change(
     cli(*args, exit_code=1)
     assert_metadata_only(hub)
     other = str(tmp_path / "other.json")
-    cli("sync", "plan", SOURCE, "-o", other)
+    cli("sync", "plan", SOURCE, "--revision", hub.ref, "-o", other)
     cli("sync", other, TARGET, "--transfer-budget", "0", exit_code=1)
     hub.requests.clear()
     failed = cli(*args, capture=True, exit_code=1)

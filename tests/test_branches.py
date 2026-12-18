@@ -21,7 +21,12 @@ def test_multi_revision_plan_pins_each_ref_and_never_contacts_ms(
     for name, tip in hub.hf_branches.items():
         hub.hf[tip] = {name + ".bin": name.encode()}
     intro = cli("sync", "plan", SOURCE, "-o", "default.json")
-    assert "--all-branches" in intro
+    assert "3 个分支" in intro and "device/a" in intro and "device_a" in intro
+    assert [b["target_branch"] for b in read_plan("default.json")["branches"]] == [
+        "master",
+        "device/a",
+        "device_a",
+    ]
     hub.requests.clear()
     result = cli(
         "sync",
@@ -137,12 +142,12 @@ def test_hf_branch_with_tag_ref_or_next_page_fails(peer, cli):
         ]
     }
     hub.fail = lambda req: httpx.Response(200, json=data)
-    assert not cli("sync", "plan", SOURCE, "--all-branches", exit_code=1)
+    assert not cli("sync", "plan", SOURCE, exit_code=1)
     data["branches"][0]["ref"] = "refs/heads/gpu"
     hub.fail = lambda req: httpx.Response(
         200, json=data, headers={"Link": '<https://elsewhere.test/>; rel="next"'}
     )
-    assert not cli("sync", "plan", SOURCE, "--all-branches", exit_code=1)
+    assert not cli("sync", "plan", SOURCE, exit_code=1)
     assert len(hub.requests) == 2
 
 
@@ -197,7 +202,7 @@ def test_missing_or_copied_branch_never_adopts_control_or_falls_back(
 ):
     hub, _ = peer
     plan = str(tmp_path / "test.json")
-    cli("sync", "plan", SOURCE, "-o", plan)
+    cli("sync", "plan", SOURCE, "--revision", "main", "-o", plan)
     args = ("sync", plan, TARGET, "--target-revision", "new")
     error = cli(*args, "--create-private", exit_code=1, capture=True)
     assert "目标分支 new 不存在" in error.err and not hub.commits

@@ -189,7 +189,7 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     plan = _planner(
         command,
         request,
-        "只读取 HF 源仓元数据，固定版本、文件范围和许可。执行 sync 时再指定 MS 目标。",
+        "默认将全部 HF 分支合为一份计划，不含标签。只读取 HF 元数据，执行 sync 时再指定 MS 目标。",
     )
     plan.add_argument("source", help="hf://owner/repo")
     plan.add_argument(
@@ -200,19 +200,19 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
         "--revision",
         action="append",
         metavar="REF",
-        help="HF 分支、标签或完整提交。可重复，每个版本生成独立计划",
+        help="只规划指定的 HF 分支、标签或完整提交。可重复，每个版本生成独立计划",
     )
     selection.add_argument(
         "--branches",
         nargs="+",
         action="extend",
         metavar="HF[:MS]",
-        help="多个 HF 分支合成一份计划。main 对应 master，其余同名，可用 源:目标 改名",
+        help="只规划列出的 HF 分支。main 对应 master，其余同名，可用 源:目标 改名",
     )
     selection.add_argument(
         "--all-branches",
         action="store_true",
-        help="把当前全部 HF 分支合成一份计划，不含标签",
+        help="规划当前全部 HF 分支（默认）",
     )
 
     status = command.add_operation(
@@ -330,7 +330,7 @@ def create_parser() -> argparse.ArgumentParser:
         "sync",
         parents=[request],
         help="同步模型到 ModelScope，生成计划或核对目标文件",
-        description="使用 ms-io sync PLAN ms://owner/repo [选项]。加 --dry-run 只读预演。"
+        description="使用 ms-io sync PLAN ms://owner/repo [选项]。默认同步计划中的全部分支。加 --dry-run 只读预演。"
         "有锁时停止，使用 sync status 只读核对文件和锁。",
     )
     _sync_options(sync, request)
@@ -572,7 +572,7 @@ def _sync(args: argparse.Namespace) -> None:
     with httpx.Client(timeout=args.timeout) as client:
         if args.operation == "plan":
             hf = HuggingFace(client, args.source)
-            if args.branches or args.all_branches:
+            if args.revision is None:
                 result = plan_from_branches(
                     hf,
                     args.branches,
@@ -581,15 +581,14 @@ def _sync(args: argparse.Namespace) -> None:
                 )
                 _save_sync(args, result, compact=True)
                 return
-            refs = args.revision or [None]
-            for ref in refs:
+            for ref in args.revision:
                 result = plan_from_hf(
                     hf,
                     ref=ref,
                     allow=args.allow_pattern,
                     ignore=args.ignore_pattern,
                 )
-                _save_sync(args, result, compact=len(refs) > 1)
+                _save_sync(args, result, compact=len(args.revision) > 1)
             return
 
         plan = sync_plan.validate_plan(read_plan(args.plan_file))

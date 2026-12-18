@@ -28,8 +28,9 @@ def model(peer, tmp_path, monkeypatch):
     return hub
 
 
+@pytest.mark.parametrize("flags", [(), ("--all-branches",)])
 def test_all_branches_freeze_a_single_advertisement_and_show_offline(
-    model, cli, tmp_path, monkeypatch
+    model, cli, tmp_path, monkeypatch, flags
 ):
     hub = model
     hub.hf_branches["alias"] = "b" * 40
@@ -39,7 +40,7 @@ def test_all_branches_freeze_a_single_advertisement_and_show_offline(
             hub.hf_branches["gb202"] = "c" * 40
 
     hub.fail = move
-    result = cli("sync", "plan", SOURCE, "--all-branches")
+    result = cli("sync", "plan", SOURCE, *flags)
     (path,) = tmp_path.glob("sync__test__model__*.json")
     assert path.name in result and "model.bin" not in result
     plan = validate_plan(read_plan(str(path)))
@@ -85,10 +86,39 @@ def test_all_branches_freeze_a_single_advertisement_and_show_offline(
     assert not hub.requests
 
 
+def test_default_without_main_preserves_all_branch_names_and_excludes_tags(model, cli):
+    def refs(req):
+        if req.url.path.endswith("/refs"):
+            return httpx.Response(
+                200,
+                json={
+                    "branches": [
+                        {"name": name, "ref": "refs/heads/" + name, "targetCommit": tip}
+                        for name, tip in model.hf_branches.items()
+                    ],
+                    "tags": [
+                        {
+                            "name": "main",
+                            "ref": "refs/tags/main",
+                            "targetCommit": SOURCE_SHA,
+                        }
+                    ],
+                },
+            )
+
+    model.fail = refs
+    cli("sync", "plan", SOURCE, "-o", "group.json")
+    plan = validate_plan(read_plan("group.json"))
+    assert [
+        (row["source_branch"], row["target_branch"]) for row in plan["branches"]
+    ] == [("gb202", "gb202"), ("source", "source")]
+    assert not any(SOURCE_SHA in r.url.path for r in model.requests)
+
+
 def test_selected_names_order_filters_and_custom_mapping(model, cli):
     model.hf_branches["master"] = "b" * 40
     model.hf_branches["设备/新"] = "c" * 40
-    error = cli("sync", "plan", SOURCE, "--all-branches", capture=True, exit_code=1)
+    error = cli("sync", "plan", SOURCE, capture=True, exit_code=1)
     assert "都映射" in error.err and len(model.requests) == 1
     result = cli(
         "sync",
@@ -159,7 +189,7 @@ def test_planning_has_no_partial_output_and_does_not_replace_existing_plan(
                 return httpx.Response(200, json={"sha": "c" * 40})
 
     model.fail = fail
-    args = ["--branches", "main", "gb202" if fault != "unknown" else "missing"]
+    args = ["--branches", "main", "missing"] if fault == "unknown" else []
     if fault == "empty-scope":
         args.extend(["--allow-pattern", "README.md"])
     reply = cli(

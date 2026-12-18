@@ -282,7 +282,7 @@ def plan_from_hf(
 
 def plan_from_branches(
     hf: HuggingFace,
-    specs: list[str] | None,
+    specs: list[str] | None = None,
     *,
     allow: list[str] | None = None,
     ignore: list[str] | None = None,
