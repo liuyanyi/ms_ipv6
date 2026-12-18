@@ -11,7 +11,7 @@ from ms_io.plans import read_plan
 from ms_io.sync.model import LOCK
 from ms_io.sync.snapshot import plan_from_sites
 
-from .hub import SOURCE, TARGET
+from .hub import SOURCE, SOURCE_SHA, TARGET
 
 client_factory = httpx.Client
 
@@ -35,6 +35,44 @@ def cli(peer, monkeypatch, capsys):
         return capsys.readouterr().out
 
     return invoke
+
+
+def test_cli_private_creation_uses_only_reviewed_source_license(peer, tmp_path, cli):
+    hub, _ = peer
+    hub.exists = False
+    hub.hf_metadata = {
+        "cardData": {"license": "apache-2.0"},
+        "tags": ["license:apache-2.0"],
+    }
+    path = str(tmp_path / "create.json")
+    result = cli(
+        "sync",
+        "plan",
+        SOURCE,
+        TARGET,
+        "--revision",
+        SOURCE_SHA,
+        "--create-private",
+        "--allow-pattern",
+        "LICENSE",
+        "-o",
+        path,
+    )
+    plan = read_plan(path)
+    assert "Apache-2.0" in result and plan["policy"]["license"] == "Apache-2.0"
+    assert not hub.exists and all(r.method == "GET" for r in hub.requests)
+    assert [r.url.path for r in hub.requests if r.url.host == "hf.test"] == [
+        f"/api/models/test/model/revision/{SOURCE_SHA}",
+        f"/api/models/test/model/tree/{SOURCE_SHA}",
+    ]
+    hub.requests.clear()
+    hub.hf_metadata = {"cardData": {"license": "mit"}}
+    assert "Apache-2.0" in cli("show", path) and not hub.requests
+    result = json.loads(cli("sync", path))
+    assert result["verified"] and hub.exists
+    (create,) = [r for r in hub.requests if r.url.path == "/api/v1/models"]
+    assert json.loads(create.content)["License"] == "Apache-2.0"
+    assert not any(r.url.path.startswith("/api/models/") for r in hub.requests)
 
 
 def test_sync_default_output_separates_plans_and_reports_filename(

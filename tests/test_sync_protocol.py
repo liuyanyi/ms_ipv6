@@ -12,6 +12,60 @@ from ms_io.sync.snapshot import inspect_target, plan_from_sites
 from .hub import SOURCE_SHA, sha
 
 
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"cardData": {"license": "mit"}}, "MIT"),
+        ({"tags": ["text-generation", "license:bsd-3-clause"]}, "BSD-3-Clause"),
+        (
+            {"cardData": {"license": ["CC-BY-4.0"]}, "tags": ["license:cc-by-4.0"]},
+            "CC-BY-4.0",
+        ),
+    ],
+)
+def test_infer_license_only_for_missing_private_target(peer, metadata, expected):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.hf_metadata = metadata
+    assert "license" not in plan_from_sites(hf, ms, create_private=True)["policy"]
+    hub.exists = False
+    plan = plan_from_sites(hf, ms, create_private=True)
+    assert plan["policy"]["license"] == expected
+    explicit = plan_from_sites(hf, ms, create_private=True, license_id="Apache-2.0")
+    assert explicit["policy"]["license"] == "Apache-2.0"
+    assert explicit["plan_id"] != plan["plan_id"]
+    assert all(
+        r.method == "GET" and "/resolve/" not in r.url.path for r in hub.requests
+    )
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"cardData": {"license": "other", "license_name": "custom"}},
+        {"cardData": {"license": ["apache-2.0", "mit"]}, "tags": ["license:mit"]},
+        {"cardData": {"license": "mit"}, "tags": ["license:apache-2.0"]},
+        {"tags": ["license:mit", "license:apache-2.0"]},
+        {"cardData": {"license": "unrecognized-license"}},
+        {"cardData": {"license": {"id": "mit"}}},
+        {"cardData": "bad", "tags": ["license:mit"]},
+        {"tags": ["license:mit", 1]},
+    ],
+)
+def test_unknown_or_ambiguous_license_requires_explicit_choice(peer, metadata):
+    hub, client = peer
+    hf, ms = hub.connect(client)
+    hub.exists = False
+    hub.hf_metadata = metadata
+    with pytest.raises(ValueError, match="--license"):
+        plan_from_sites(hf, ms, create_private=True)
+    plan = plan_from_sites(hf, ms, create_private=True, license_id="Other")
+    assert plan["policy"]["license"] == "Other"
+    assert all(
+        r.method == "GET" and "/resolve/" not in r.url.path for r in hub.requests
+    )
+
+
 def test_lfs_only_explicit_exact_positive_objects(peer):
     expected = sha(b"abc")
     ok = {"oid": expected, "size": 3}

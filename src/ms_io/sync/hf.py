@@ -11,6 +11,29 @@ from .http import Site, origin
 from .model import File, Tree, file_path, hex_id, repo_id, revision, validate_paths
 
 
+def _declared_license(info: dict) -> str | None:
+    """Return a single consistent license ID from the resolved model metadata."""
+    card = info.get("cardData")
+    tags = info.get("tags", [])
+    if card is not None and not isinstance(card, dict):
+        return None
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        return None
+    ids = {
+        tag.removeprefix("license:").strip().lower()
+        for tag in tags
+        if tag.startswith("license:")
+    }
+    if card and "license" in card:
+        value = card["license"]
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        if not isinstance(value, str):
+            return None
+        ids.add(value.strip().lower())
+    return ids.pop() if len(ids) == 1 else None
+
+
 class HuggingFace(Site):
     """Resolve a source once. All later reads use its full commit ID."""
 
@@ -25,6 +48,11 @@ class HuggingFace(Site):
         self.base = "/api/models/" + quote(self.repo)
 
     def snapshot(self, ref: str | None) -> tuple[str, Tree]:
+        """Return the pinned file listing without requiring a license."""
+        commit, tree, _ = self.snapshot_with_license(ref)
+        return commit, tree
+
+    def snapshot_with_license(self, ref: str | None) -> tuple[str, Tree, str | None]:
         """Cross-check the paginated tree against model metadata when available."""
         path = self.base
         if ref is not None:
@@ -117,7 +145,7 @@ class HuggingFace(Site):
             }:
                 raise ValueError("HF 分页清单不完整")
         validate_paths(set(result))
-        return commit, result
+        return commit, result, _declared_license(info)
 
     def read(self, commit: str, path: str, size: int) -> Iterator[bytes]:
         """Read a single immutable raw file."""

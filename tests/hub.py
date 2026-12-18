@@ -42,6 +42,7 @@ class Hub:
             }
         }
         self.ref = SOURCE_SHA
+        self.hf_metadata = {}
         self.visibility = 1
         self.exists = True
         self.commits = []
@@ -109,6 +110,7 @@ class Hub:
             return httpx.Response(
                 200,
                 json={
+                    **self.hf_metadata,
                     "sha": self.ref,
                     "siblings": [{"rfilename": p} for p in self.hf[self.ref]],
                 },

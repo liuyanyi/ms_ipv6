@@ -140,7 +140,9 @@ def _build(
     ):
         raise ValueError("建仓许可无效，--license 需与 --create-private 一起使用")
     if target["commit"] is None and "license" not in policy:
-        raise ValueError("新建私有仓库需明确提供 --license 许可标识")
+        raise ValueError(
+            "新建私有仓库的计划缺少许可，请核对源仓库或使用 --license 重新规划"
+        )
     if target["commit"] is None and (
         not policy["create_private"]
         or target["prior_state"]

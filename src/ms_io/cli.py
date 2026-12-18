@@ -165,7 +165,9 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
         help="允许执行同步时创建确认不存在的私有目标",
     )
     plan.add_argument(
-        "--license", dest="license_id", help="创建私有仓时的许可标识，需与源许可相符"
+        "--license",
+        dest="license_id",
+        help="与 --create-private 一起指定建仓许可。省略时从 HF 源仓元数据识别",
     )
     plan.add_argument(
         "--allow-batches", action="store_true", help="允许分批发布，中间版本可见"
@@ -287,6 +289,8 @@ def _sync(args: argparse.Namespace) -> None:
                 encoding="utf-8",
             )
             sync_plan.show(result)
+            if args.license_id is None and "license" in result["policy"]:
+                print("从 HF 元数据识别的建仓许可", result["policy"]["license"])
             print("同步计划已保存", output)
             return
 

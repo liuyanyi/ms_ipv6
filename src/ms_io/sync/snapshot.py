@@ -2,12 +2,19 @@
 
 from dataclasses import dataclass
 
+from modelscope_hub.constants import License
+
 from ..plans import selected
 from .hf import HuggingFace
 from .model import LOCK, STATE, TOOLS, Head, Tree, hex_id, revision
 from .ms import ModelScope
 from .plan import make_plan
 from .state import Control, git_digest_paths, read_control, source_file, user_files
+
+# Never choose an SDK default or translate a custom license into "Other".
+_CREATION_LICENSES = {
+    item.value.lower(): item.value for item in License if item != License.OTHER
+}
 
 
 @dataclass
@@ -83,7 +90,13 @@ def plan_from_sites(
         raise ValueError(
             "目标分支已锁定，请用原计划查询 ms-io sync status，确认旧进程已停止后再恢复或终止"
         )
-    commit, source = hf.snapshot(ref)
+    commit, source, declared = hf.snapshot_with_license(ref)
+    if target.head.commit is None and create_private and license_id is None:
+        license_id = _CREATION_LICENSES.get(declared or "")
+        if not license_id:
+            raise ValueError(
+                "无法从 HF 元数据确定唯一且可识别的建仓许可，请核对源仓库后用 --license 指定"
+            )
     user_files(source, source=True)
     if target.head.commit and ms.head(target.head.branch) != target.head:
         raise ValueError("规划期间目标发生变更")
