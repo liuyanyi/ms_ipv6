@@ -36,21 +36,38 @@ def attributes_peer(peer, monkeypatch, new=ORIGINAL + RULE, *, unrelated=False):
     return hf, ms, hub
 
 
-def test_attributes_requires_review_and_out_of_scope(peer, monkeypatch):
+def test_default_append_excludes_in_scope_files_and_preserves_old_policy(
+    peer, monkeypatch
+):
     hf, ms, hub = attributes_peer(peer, monkeypatch)
+    assert "allow_lfs_attributes" not in plan_from_sites(hf, ms)["policy"]
     with pytest.raises(ValueError, match="gitattributes"):
         plan_from_sites(hf, ms, allow_lfs_attributes=True)
-    plan = plan_from_sites(hf, ms, allow=["vocab.json"])
-    approved = plan_from_sites(hf, ms, allow=["vocab.json"], allow_lfs_attributes=True)
+    plan = plan_from_sites(hf, ms, allow=["vocab.json"], allow_lfs_attributes=False)
+    approved = plan_from_sites(hf, ms, allow=["vocab.json"])
+    assert approved["policy"]["allow_lfs_attributes"] is True
+    assert "allow_lfs_attributes" not in validate_plan(plan)["policy"]
     assert plan["plan_id"] != approved["plan_id"]
     with pytest.raises(ValueError, match="gitattributes"):
         Executor(hf, ms, plan).run()
     assert STATE not in hub.files() and LOCK in hub.files()
 
 
+def test_auto_append_requires_an_existing_verifiable_attributes_file(peer, monkeypatch):
+    hf, ms, hub = attributes_peer(peer, monkeypatch)
+    hub.no_digest.add(ATTRIBUTES)
+    plan = plan_from_sites(hf, ms, allow=["vocab.json"])
+    assert "allow_lfs_attributes" not in plan["policy"]
+    hub.update({ATTRIBUTES: None})
+    assert (
+        "allow_lfs_attributes"
+        not in plan_from_sites(hf, ms, allow=["vocab.json"])["policy"]
+    )
+
+
 def test_single_append_checked_once_per_attempt_including_replay(peer, monkeypatch):
     hf, ms, hub = attributes_peer(peer, monkeypatch)
-    plan = plan_from_sites(hf, ms, ignore=[ATTRIBUTES], allow_lfs_attributes=True)
+    plan = plan_from_sites(hf, ms, ignore=[ATTRIBUTES])
     runner = Executor(hf, ms, plan)
     for count in (3, 0):
         hub.requests.clear()
@@ -70,7 +87,7 @@ def test_single_append_checked_once_per_attempt_including_replay(peer, monkeypat
 
 def test_exact_append_takeover_and_success_replay(peer, monkeypatch):
     hf, ms, hub = attributes_peer(peer, monkeypatch)
-    plan = plan_from_sites(hf, ms, ignore=[ATTRIBUTES], allow_lfs_attributes=True)
+    plan = plan_from_sites(hf, ms, ignore=[ATTRIBUTES])
     assert validate_plan(plan)["policy"]["allow_lfs_attributes"] is True
     runner = Executor(hf, ms, plan)
 
@@ -105,7 +122,7 @@ def test_exact_append_takeover_and_success_replay(peer, monkeypatch):
 )
 def test_attributes_never_masks_unplanned_mutation(peer, monkeypatch, new, unrelated):
     hf, ms, hub = attributes_peer(peer, monkeypatch, new, unrelated=unrelated)
-    plan = plan_from_sites(hf, ms, allow=["vocab.json"], allow_lfs_attributes=True)
+    plan = plan_from_sites(hf, ms, allow=["vocab.json"])
     with pytest.raises(ValueError, match="gitattributes"):
         Executor(hf, ms, plan).run()
     assert STATE not in hub.files()

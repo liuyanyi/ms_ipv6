@@ -6,6 +6,7 @@ from datetime import datetime
 
 from ..plans import canonical, digest, patterns, selected
 from .actions import MAX_ACTIONS, MAX_BODY, action_bytes, check_budget, storage
+from .attributes import ATTRIBUTES, MAX_ATTRIBUTES
 from .model import (
     File,
     Head,
@@ -128,12 +129,10 @@ def _build(
         raise ValueError("不支持的同步策略")
     if "allow_lfs_attributes" in policy and (
         policy["allow_lfs_attributes"] is not True
-        or selected(".gitattributes", scope)
+        or selected(ATTRIBUTES, scope)
         or target["commit"] is None
     ):
-        raise ValueError(
-            "--allow-lfs-attributes 仅限已有仓库，且须在同步范围中排除 .gitattributes"
-        )
+        raise ValueError("仅允许给已有仓库中同步范围外的 .gitattributes 追加 LFS 规则")
     if "license" in policy and (
         not policy["create_private"]
         or not isinstance(policy["license"], str)
@@ -334,7 +333,7 @@ def make_plan(
     create_private: bool = False,
     license_id: str | None = None,
     allow_batches: bool = False,
-    allow_lfs_attributes: bool = False,
+    allow_lfs_attributes: bool | None = None,
     schema_version: int = SCHEMA_VERSION,
 ) -> dict:
     """Compare already collected evidence. No network calls or side effects."""
@@ -347,6 +346,20 @@ def make_plan(
     }
     dst = user_files(target)
     validate_paths(set(src) | set(dst))
+    if allow_lfs_attributes is None:
+        # Only new plans gain this permission. Replaying a saved plan must
+        # never expand its scope or change its reviewed policy and ID.
+        attrs = dst.get(ATTRIBUTES)
+        allow_lfs_attributes = (
+            schema_version == SCHEMA_VERSION
+            and head.commit is not None
+            and not selected(ATTRIBUTES, scope)
+            and attrs is not None
+            and attrs.storage == "git"
+            and attrs.sha256 is not None
+            and attrs.size < MAX_ATTRIBUTES
+            and any(storage(path, f.size) == "lfs" for path, f in src.items())
+        )
     rows = [
         {
             "path": path,

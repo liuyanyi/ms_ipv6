@@ -144,7 +144,8 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     plan = _planner(
         command,
         request,
-        "只读取清单和控制文件。新计划重传 HF 普通文件，LFS 可跳过或复用。",
+        "只读取清单和控制文件。新计划重传 HF 普通文件，LFS 可跳过或复用。"
+        "范围外的 .gitattributes 只允许为本批 LFS 路径精确追加规则。",
     )
     plan.add_argument("source", help="hf://owner/repo")
     plan.add_argument("target", help="ms://owner/repo")
@@ -165,11 +166,6 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     )
     plan.add_argument(
         "--license", dest="license_id", help="创建私有仓时的许可标识，需与源许可相符"
-    )
-    plan.add_argument(
-        "--allow-lfs-attributes",
-        action="store_true",
-        help="允许 MS 在范围外的 .gitattributes 末尾为本批 LFS 路径追加精确规则",
     )
     plan.add_argument(
         "--allow-batches", action="store_true", help="允许分批发布，中间版本可见"
@@ -282,7 +278,6 @@ def _sync(args: argparse.Namespace) -> None:
                 create_private=args.create_private,
                 license_id=args.license_id,
                 allow_batches=args.allow_batches,
-                allow_lfs_attributes=args.allow_lfs_attributes,
             )
             output = Path(
                 args.output if args.output is not None else _sync_filename(result)

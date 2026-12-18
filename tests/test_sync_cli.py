@@ -270,6 +270,7 @@ def test_cli_rejects_mixed_modes_and_wrong_plan_types_before_io(
         ("sync", "status", path, "--hash-budget", "0"),
         ("sync", "status", path, "--rehash"),
         ("sync", "plan", SOURCE, TARGET, "-o", path, "--hash-budget", "10"),
+        ("sync", "plan", SOURCE, TARGET, "--allow-lfs-attributes"),
         ("sync", path, "--hash-budget", "0"),
         ("sync", path, "--rehash"),
         ("download", "test", str(legacy), "--local-dir", str(folder)),

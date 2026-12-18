@@ -71,7 +71,7 @@ def plan_from_sites(
     create_private: bool = False,
     license_id: str | None = None,
     allow_batches: bool = False,
-    allow_lfs_attributes: bool = False,
+    allow_lfs_attributes: bool | None = None,
 ) -> dict:
     """Read only provider listings and control records, never model payloads."""
     if ref is not None:
