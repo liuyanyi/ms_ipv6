@@ -8,6 +8,15 @@ ModelScope IO 是社区维护的 ModelScope 下载与仓库迁移工具。发行
 
 用 `download plan` 或 `sync plan` 生成本地 JSON，规划阶段只读远端。用 `show` 离线审阅后，可将原计划复制到另一台机器执行。`download` 和 `sync` 分别校验计划类型和执行参数。`download` 下的 `plan`、`test` 和 `sync` 下的 `plan`、`status` 在紧跟命令名时表示子命令。同名计划文件可用相对路径指定，例如 `./status`。
 
+两种计划都可用 `-o FILE` 或 `--output FILE` 指定文件名。省略时写入当前目录，仓库 ID 中的 `/` 替换为 `__`。
+
+| 计划 | 默认文件名 |
+|---|---|
+| 下载 | `{repo_type}__{repo_id}.json` |
+| 同步 | `sync__{源仓ID}__to__{目标仓ID}__{plan_id前12位}.json` |
+
+同步文件名不含协议前缀，超过 255 个 UTF-8 字节时使用 `sync__{完整plan_id}.json`。同步计划会打印实际路径。源或目标提交、范围或策略变化会改变计划 ID。恢复时保留并使用原计划。
+
 ### 下载到本地
 
 ```bash
@@ -21,8 +30,7 @@ ms-io download qwen.json --local-dir ./models/Qwen3-0.6B
 ### 仓库间同步（实验性）
 
 ```bash
-ms-io sync plan hf://example/model ms://my-org/model-gb202 \
-  --revision gb202 --target-revision master -o gb202.json
+ms-io sync plan hf://example/model ms://my-org/model-gb202 --revision gb202 --target-revision master -o gb202.json
 ms-io show gb202.json
 ms-io sync gb202.json --workers 1
 ms-io sync status gb202.json
@@ -44,9 +52,10 @@ URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径�
 
 | 命令 | 行为 |
 |---|---|
+| `--version` | 打印版本后退出 |
 | `download plan` / `sync plan` | 生成计划，不创建仓库、写锁、上传或推进恢复状态。同步固定源提交，下载沿用 master |
 | `show PLAN` | 离线审阅下载或同步计划，显示文件清单及统计。同步计划还会列出动作、冲突和流量估算 |
-| `download PLAN --local-dir DIR` | 只接受下载计划。下载到本地，默认跳过已有文件 |
+| `download PLAN --local-dir DIR` | 只接受下载计划。下载到本地，默认跳过已有文件，使用 `--overwrite` 重新下载并替换 |
 | `download test PLAN` | 只检查下载计划中的 raw 域名 AAAA 解析，不写文件。`--raw-dns` 可重复指定 |
 | `sync PLAN` | 只接受同步计划。无锁时校验目标并开始，有锁时停止。v2 新计划重传普通 Git 文件，只有 HF LFS 文件可跳过或复用。相同计划已成功时只读复核 |
 | `sync PLAN --resume` | 使用原计划接管匹配的锁，核对已提交批次后从剩余文件继续 |
@@ -57,17 +66,42 @@ URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径�
 
 | 参数 | 适用范围与语义 |
 |---|---|
-| `-o FILE` | sync plan 必填。建议使用 Git 忽略的 `sync__*.json`。只执行可信来源的计划 |
+| `-o FILE` | sync plan 可选。自动命名符合 Git 忽略的 `sync__*.json`。只执行可信来源的计划 |
 | `--allow-pattern`、`--ignore-pattern` | sync plan 可重复。区分大小写，目录模式以 `/` 结尾，排除优先 |
 | `--overwrite-path PATH` | sync plan 可重复。仅接受冲突或首次接管时要求内容一致的精确路径，包含目标独立删除。MS 已有文件缺少 SHA-256 时不能强制覆盖 |
-| `--create-private --license ID` | sync plan 记录建仓授权和许可标识。只在带令牌且收到明确缺仓响应后规划新建。执行同步时复查并创建，若平台自动初始化了内容则停止并要求重新规划。已有仓不更改许可或权限 |
-| `--allow-lfs-attributes` | 仅限已有目标且 .gitattributes 在同步范围外。允许平台为本批 LFS 路径精确追加规则，默认关闭。原有内容变动、删除、通配规则或其他路径仍会阻断执行 |
+| `--create-private` | sync plan 记录私有建仓授权。仅带令牌且收到明确缺仓响应后规划新建，执行时复查并创建。若平台自动初始化内容则停止并要求重新规划 |
+| `--license ID` | 仅配合 `--create-private` 指定建仓许可，显式值优先。省略时从固定 HF 源版本的元数据识别 |
 | `--allow-batches` | sync plan 授权超预算时按计划所列批次发布，中间版本可见。默认超过单次预算即报错 |
-| `--transfer-budget BYTES` | 仅用于执行同步或恢复。按整文件预留本进程的源文件读取量，包含内联、所有批次、所有 worker 和重试。默认沿用首轮计划上界和重试次数限制。设为 0 时无法读取未提交的非空普通文件，HF LFS 文件可跳过或复用。仍允许写锁、提交和核验 |
+| `--transfer-budget SIZE` | 同步执行或恢复时的源内容读取预算。所有批次、线程、内联和重试共用，按整文件预留。省略时仍遵守计划上界和重试次数限制。设为 0 时不读取非空源文件，仍允许写锁、提交和核验 |
 | `--workers N`、`--timeout SEC` | 同步默认 1 个传输线程，HTTP 超时默认 60 秒。下载默认 4 个线程 |
 | `--resume` | 确认旧进程已经停止后恢复。锁须与原计划和当前分支头匹配，成功接管后生成新的运行 ID |
 | `--abort` | 终止并解锁，随后须重新规划。与 `--resume` 互斥，不接受传输预算或 worker 设置 |
 | `--run-id RUN_ID` | 可选，仅与 `--resume` 或 `--abort` 一起使用。传入 `sync status` 中的 `lock.run_id`，若持有者已变则拒绝操作 |
+
+`--transfer-budget` 支持非负整数字节或带 K、M、G 的十进制数，大小写均可，按 1024 进位并向下取整到字节。比如 `512K` 为 524,288 字节，`1.5G` 为 1,610,612,736 字节。恢复时按本次可用额度重新指定。
+
+```bash
+# 正常启动
+ms-io sync gb202.json --transfer-budget 1.5G
+
+# 仅在中断并确认旧进程已停、原计划仍持锁时恢复
+ms-io sync gb202.json --resume --transfer-budget 512M
+```
+
+新计划自动检查符合条件的[范围外 LFS 规则追加](sync.md#数据传输与发布)。如果要保留目标仓库的规则文件，在规划时用 `--ignore-pattern .gitattributes` 或筛选要同步的文件。未排除的规则文件仍按范围内文件核验。
+
+### 新建私有仓库的许可
+
+```bash
+ms-io sync plan hf://Qwen/Qwen3-0.6B ms://my-org/new-model --create-private -o sync__new.json
+ms-io show sync__new.json
+```
+
+目标明确不存在时，规划从同一次 HF 版本查询中读取 `cardData.license` 和 `license:` 标签。只有单一、无冲突且能映射到 ModelScope 具体许可的标识才自动采用，例如 [HF 模型卡许可](https://huggingface.co/docs/hub/repositories-licenses) 中的 `apache-2.0` 对应 `Apache-2.0`。单元素列表也可识别。未声明、多许可、字段冲突、`other` 或未知标识需先核对源许可，再用 `--license ID` 指定。工具不会下载 README 或 LICENSE 推测许可，也不会默认填入 Apache-2.0。
+
+审阅 `policy.license` 后再执行。建仓许可参与计划 ID 计算，执行时直接使用已审阅的值。已有仓库的权限和许可不变。仓库中的 LICENSE 文件仍按路径筛选和普通文件规则同步。
+
+### 站点与凭据
 
 执行端从当前环境读取 `HF_ENDPOINT` 和 `MODELSCOPE_ENDPOINT`，默认分别为 `https://huggingface.co` 与 `https://modelscope.cn`。两端只接受可信 HTTPS 站点。令牌随各自站点请求发送。跨域 GET 和 HEAD 不自动转发凭据，PUT 与 POST 不跟随重定向。若服务要求向单独的上传站点发送 MS 令牌，须独立核实站点后在执行环境显式设置 `MODELSCOPE_LFS_ENDPOINT`，不得从计划或签名链接推断。中国站私有仓实测值为 `https://lfs.modelscope.cn`。该配置也限定 Git LFS 下载授权可用于哪个站点的 HEAD 请求。
 

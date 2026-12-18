@@ -46,7 +46,7 @@ ms-io download plan ms://tencent-community/CL-bench
 ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads/CL-bench
 ```
 
-计划默认命名为 `{repo_type}__{repo_id}.json`，仓库 ID 中的 `/` 替换为 `__`。也可通过 `--output` 指定输出文件。
+下载计划默认命名为 `{repo_type}__{repo_id}.json`，仓库 ID 中的 `/` 替换为 `__`。也可通过 `-o` 或 `--output` 指定输出文件。下载默认跳过已有文件，重新下载时加 `--overwrite`。
 
 ## HF → ModelScope 同步（实验性）
 
@@ -57,6 +57,8 @@ ms-io sync plan hf://Qwen/Qwen3-0.6B ms://Qwen/Qwen3-0.6B --allow-pattern model.
 ms-io show sync__review.json
 ms-io sync status sync__review.json
 ```
+
+下载和同步都可以省略 `-o`。例如 `ms-io sync plan hf://Qwen/Qwen3-0.6B ms://my-org/my-model` 会在当前目录生成 `sync__Qwen__Qwen3-0.6B__to__my-org__my-model__<计划ID前12位>.json`，命令末尾会显示实际路径。脚本需要固定文件名时使用 `-o`。
 
 `sync status` 按计划逐个核对目标文件，输出 JSON。文件一致返回 `0`。缺失、多出、内容不同或无法核验时返回 `2`，仍会列出差异、锁和基线。要确认同步已完成，同时检查 `verified=true`、`baseline_recorded=true` 和 `lock=null`。
 
@@ -71,7 +73,7 @@ ms-io sync status sync__review.json
 ```bash
 uv run --no-sync --env-file .env ms-io sync plan hf://Qwen/Qwen3-0.6B ms://my-org/isolated-test --revision c1899de289a04d12100db370d81485cdf75e47ca --target-revision master --allow-pattern config.json --allow-pattern LICENSE -o sync__test.json
 ms-io show sync__test.json
-uv run --no-sync --env-file .env ms-io sync sync__test.json --workers 1 --transfer-budget 12069
+uv run --no-sync --env-file .env ms-io sync sync__test.json --workers 1 --transfer-budget 12K
 uv run --no-sync --env-file .env ms-io sync status sync__test.json
 ```
 
@@ -92,13 +94,13 @@ uv run --no-sync --env-file .env ms-io sync status sync__test.json
 
 ### 同步预算与仓库选项
 
-示例中两份文件合计 12,069 字节。`--transfer-budget` 限制本次同步为传输读取的源文件字节，每次尝试前按文件大小预留，包含内联文件和重试。设为 0 可只尝试复用、跳过或发布空文件，仍可能写入锁和提交。预算不足时先查看 `sync status`。
+示例中两份文件合计 12,069 字节，`12K` 的预算是 12,288 字节。`--transfer-budget` 接受整数字节数或 `512K`、`128M`、`1.5G` 等写法。K、M、G 不区分大小写，按 1024 进位，不足一字节的部分向下取整。每次尝试前按整份文件预留，所有线程共享预算，包含内联文件和重试。设为 0 仍可能写锁和提交。只读核对用 `sync status`。
 
 HF 普通文件在 MS 上可能需要用 LFS 存储。客户端逐个暂存这类文件，超过 8 MiB 时使用系统临时目录，处理完关闭并清理。HF LFS 权重仍直接流式传输。
 
-若需创建私有仓，规划时加 `--create-private --license Apache-2.0`，许可须与所选源匹配。站点可能自动创建 README.md 和 .gitattributes。此时首次同步会停止，应以实际仓库重新规划，去掉建仓选项。
+若需创建私有仓，规划时加 `--create-private`。目标确实不存在时，工具从 HF 源版本的元数据识别许可，并将结果写入计划的 `policy.license`。规划不会下载 README 或 LICENSE。无法唯一识别时，核对源仓库后加 `--license ID` 重新规划。已有仓库的许可保持不变。若平台自动初始化 README.md 和 .gitattributes，首次执行会停止，请移除建仓选项并按实际内容重新规划。
 
-在中国站私有仓实测时，LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。部分 LFS 路径会触发平台向 .gitattributes 追加规则。默认遇到范围外变化即停止。确需接受时，规划时排除该文件并显式使用 `--allow-lfs-attributes`。仅允许本批 LFS 路径的精确追加，详见[实测记录](docs/s0.md)。普通文本可能被平台转换换行，严格核验仍以源原始字节为准。
+在中国站私有仓实测时，LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。若已有仓库的 `.gitattributes` 在同步范围外且能核实原文，新计划自动允许 MS 为本批 LFS 文件精确追加规则。其他范围外变化仍会停止同步。范围内的 `.gitattributes` 与普通文件一样严格核验，详见[规则检查](docs/sync.md#数据传输与发布)。普通文本可能被平台转换换行，严格核验仍以源原始字节为准。
 
 ## 从 ms-ipv6 迁移
 
@@ -151,7 +153,6 @@ ms-io download <plan.json> --local-dir <DIR> [选项]
 | `--workers N` | 并发数，默认 `4` |
 | `--timeout SEC` | HTTP 超时秒数，默认 `60` |
 | `--overwrite` | 重新下载已有目标文件，完成后替换 |
-| `--no-skip-existing` | 关闭已有文件跳过；同时指定时以 `--overwrite` 为准 |
 | `--raw-dns DNS` | raw 域名的 AAAA 解析方式，默认 `auto` |
 | `--allow-raw-direct` | 直接下载 raw URL，跳过 AAAA 检查和 IPv6 强制 |
 | `-v, --verbose` | 输出详细日志 |
