@@ -64,7 +64,7 @@ def check_name(name: str) -> None:
         or len(name.encode()) > 1024
         or any(len(part.encode()) > 255 for part in name.split("/"))
     ):
-        raise ValueError("请用 --target-revision 指定有效的分支短名称")
+        raise ValueError("请指定有效的 MS 分支短名称")
 
 
 def _packets(data: bytearray) -> Iterator[bytes | None]:
@@ -213,4 +213,4 @@ def create_empty_branch(ms: Site, repo: str, name: str) -> None:
             b"ok refs/heads/" + name.encode(),
             None,
         ]:
-            raise ValueError("Git 未确认创建指定分支。请先用 ms-io branches 核对")
+            raise ValueError("Git 未确认创建指定分支。请先用 ms-io sync status 核对")

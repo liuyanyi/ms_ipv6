@@ -6,10 +6,11 @@ from functools import partial
 
 from modelscope_hub.constants import License
 
-from ..console import console, plan_rows
+from ..console import console, plan_rows, show_branch_plan
 from ..plans import canonical, digest, patterns, selected
 from .actions import MAX_ACTIONS, MAX_BODY, action_bytes, check_budget, storage
 from .attributes import ATTRIBUTES, MAX_ATTRIBUTES
+from .git_refs import check_name
 from .model import (
     File,
     Head,
@@ -28,6 +29,7 @@ ENVELOPE = 2048
 # V1/V2 files already contain both sides. V3 binds its target in memory only.
 BOUND_VERSION = 2
 SCHEMA_VERSION = 3
+BRANCH_VERSION = 4
 
 
 # Never choose an SDK default or translate a custom license into "Other".
@@ -42,6 +44,9 @@ class BatchConsentRequired(ValueError):
 
 def plan_id(plan: dict) -> str:
     """Hash every behavioral field in canonical path order."""
+    if plan.get("schema_version") == BRANCH_VERSION:
+        # Order and target names are part of the reviewed publication request.
+        return digest({k: v for k, v in plan.items() if k != "plan_id"})
     excluded = {"summary", "plan_id"}
     # A fresh HF plan requests a new sync even when the source has not moved.
     # A copy of the original file must still address the same remote checkpoint.
@@ -191,6 +196,7 @@ def make_source_plan(
     license_id: str | None = None,
     allow: list[str] | None = None,
     ignore: list[str] | None = None,
+    created_at: str | None = None,
 ) -> dict:
     """Freeze a filtered HF listing for one or more future destinations."""
     scope = _scope(allow, ignore)
@@ -208,9 +214,94 @@ def make_source_plan(
             for p, f in user_files(source, source=True).items()
             if selected(p, scope)
         ],
-        datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        created_at or datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         license_id,
     )
+
+
+def branch_mapping(specs: list[str]) -> list[tuple[str, str]]:
+    """Parse explicit HF[:MS] names. Reject many-to-one and prefix collisions."""
+    mapping: dict[str, str] = {}
+    targets: dict[str, str] = {}
+    for spec in specs:
+        src, sep, dst = spec.partition(":")
+        revision(src)
+        if not sep:
+            dst = "master" if src == "main" else src
+        check_name(dst)
+        if src in mapping:
+            raise ValueError(f"重复选择 HF 分支 {src}")
+        if dst in targets:
+            raise ValueError(
+                f"HF 分支 {targets[dst]} 和 {src} 都映射到 MS {dst}。"
+                "请用 --branches 源分支:目标分支 指定不同名称"
+            )
+        mapping[src] = dst
+        targets[dst] = src
+    if not mapping:
+        raise ValueError("没有可同步的 HF 分支")
+    for dst in targets:
+        parent = dst.rpartition("/")[0]
+        while parent:
+            if parent in targets:
+                raise ValueError(f"MS 分支路径冲突 {parent} 与 {dst}")
+            parent = parent.rpartition("/")[0]
+    return list(mapping.items())
+
+
+def branch_source(plan: dict, branch: dict) -> dict:
+    """Expand a v4 member to the exact v3 plan used for locks and manifests."""
+    return {
+        "kind": "sync",
+        "schema_version": SCHEMA_VERSION,
+        "source": {
+            **plan["source"],
+            "revision": branch["source_branch"],
+            "commit": branch["commit"],
+        },
+        "scope": plan["scope"],
+        "created_at": plan["created_at"],
+        **{k: branch[k] for k in ("license", "files", "summary", "plan_id")},
+    }
+
+
+def make_branch_plan(members: list[tuple[str, dict]]) -> dict:
+    """Pack source plans together without binding an MS repository or live state."""
+    if not members:
+        raise ValueError("没有可同步的 HF 分支")
+    first = members[0][1]
+    common = {k: first["source"][k] for k in ("uri", "site", "repo_type")}
+    branches = []
+    for dst, child in members:
+        if (
+            any(child["source"][k] != v for k, v in common.items())
+            or child["scope"] != first["scope"]
+            or child["created_at"] != first["created_at"]
+        ):
+            raise ValueError("分支计划的源、范围或规划时间不一致")
+        branches.append(
+            {
+                "source_branch": child["source"]["revision"],
+                "target_branch": dst,
+                "commit": child["source"]["commit"],
+                **{k: child[k] for k in ("license", "files", "summary", "plan_id")},
+            }
+        )
+    branch_mapping([b["source_branch"] + ":" + b["target_branch"] for b in branches])
+    licenses = {b["license"] for b in branches}
+    summary = {k: sum(b["summary"][k] for b in branches) for k in first["summary"]}
+    plan = {
+        "kind": "sync",
+        "schema_version": BRANCH_VERSION,
+        "source": common,
+        "created_at": first["created_at"],
+        "scope": first["scope"],
+        "license": first["license"] if len(licenses) == 1 else None,
+        "summary": {"branches": len(branches), **summary},
+        "branches": branches,
+    }
+    plan["plan_id"] = plan_id(plan)
+    return plan
 
 
 def _build(
@@ -534,6 +625,21 @@ def validate_plan(plan: dict) -> dict:
     try:
         if plan["kind"] != "sync":
             raise ValueError("不支持的同步计划类型或版本")
+        if plan["schema_version"] == BRANCH_VERSION:
+            if (
+                not isinstance(plan["branches"], list)
+                or plan_id(plan) != plan["plan_id"]
+            ):
+                raise ValueError("多分支计划摘要不匹配")
+            expected = make_branch_plan(
+                [
+                    (row["target_branch"], validate_plan(branch_source(plan, row)))
+                    for row in plan["branches"]
+                ]
+            )
+            if canonical(plan) != canonical(expected):
+                raise ValueError("多分支计划字段、许可或统计不匹配")
+            return expected
         if not isinstance(plan["files"], list) or plan_id(plan) != plan["plan_id"]:
             raise ValueError("同步计划摘要不匹配")
         if plan["schema_version"] == SCHEMA_VERSION:
@@ -564,6 +670,9 @@ def validate_plan(plan: dict) -> dict:
 
 def show(plan: dict, *, compact: bool = False) -> None:
     """Display every decision and all unknowns, without network access."""
+    if plan["schema_version"] == BRANCH_VERSION:
+        show_branch_plan(plan, verbose=not compact)
+        return
     src = plan["source"]
     out = console()
     line = partial(out.print, soft_wrap=True)
@@ -590,7 +699,7 @@ def show(plan: dict, *, compact: bool = False) -> None:
             line("MS 目标分支独立选择。省略 --target-revision 将使用 MS 默认分支。")
         elif not any(f["source"]["storage"] == "lfs" for f in plan["files"]):
             line(
-                f"当前范围未发现 LFS 文件。可用 ms-io branches {src['uri']} 检查其他分支。",
+                "当前范围未发现 LFS 文件。可用 sync plan --all-branches 规划全部分支。",
                 style="yellow",
             )
         if compact:

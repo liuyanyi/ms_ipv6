@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from collections.abc import Iterable
+from copy import copy
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -15,18 +16,31 @@ from loguru import logger
 from modelscope_hub import HubError
 
 from . import __version__
-from .console import console, show_branches, show_download_preview, show_preview
+from .console import (
+    console,
+    show_branch_interruption,
+    show_branch_report,
+    show_download_preview,
+    show_preview,
+)
 from .download.downloader import ModelScopeDownloader
 from .download.plan import preview_download, repository_id, show_plan
 from .guidance import NextSteps
 from .plans import plan_filename, read_plan, revision
 from .sync import plan as sync_plan
-from .sync.execute import Executor, check_sites
+from .sync.execute import Executor, TargetInitialized, check_sites
 from .sync.hf import HuggingFace
 from .sync.model import repo_id
 from .sync.ms import ModelScope
+from .sync.multi import BranchSync
 from .sync.preview import preview
-from .sync.snapshot import TargetOptions, inspect_target, plan_from_hf
+from .sync.snapshot import (
+    TargetMissing,
+    TargetOptions,
+    inspect_target,
+    plan_from_branches,
+    plan_from_hf,
+)
 from .utils import setup_logging
 
 
@@ -77,7 +91,7 @@ class _TargetBranch(argparse.Action):
         option_string: str | None = None,
     ) -> None:
         if getattr(namespace, self.dest) is not None:
-            parser.error("一次只可指定一个 --target-revision。请按目标分支分别执行")
+            parser.error(f"一次只可指定一个 {option_string}。请按分支分别执行")
         setattr(namespace, self.dest, values)
 
 
@@ -164,7 +178,10 @@ def _sync_filename(plan: dict) -> str:
     """Keep separate plans available for review and recovery."""
     source = plan["source"]
     return plan_filename(
-        "sync", source["uri"].removeprefix("hf://"), source["revision"], plan["plan_id"]
+        "sync",
+        source["uri"].removeprefix("hf://"),
+        source.get("revision"),
+        plan["plan_id"],
     )
 
 
@@ -178,11 +195,24 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     plan.add_argument(
         "-o", "--output", help="输出同步计划 JSON，默认按源仓和计划 ID 命名"
     )
-    plan.add_argument(
+    selection = plan.add_mutually_exclusive_group()
+    selection.add_argument(
         "--revision",
         action="append",
         metavar="REF",
         help="HF 分支、标签或完整提交。可重复，每个版本生成独立计划",
+    )
+    selection.add_argument(
+        "--branches",
+        nargs="+",
+        action="extend",
+        metavar="HF[:MS]",
+        help="多个 HF 分支合成一份计划。main 对应 master，其余同名，可用 源:目标 改名",
+    )
+    selection.add_argument(
+        "--all-branches",
+        action="store_true",
+        help="把当前全部 HF 分支合成一份计划，不含标签",
     )
 
     status = command.add_operation(
@@ -195,10 +225,18 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
         parser.add_argument(
             "target", nargs="?", help="目标 ms://owner/repo。仅 v1/v2 旧计划省略"
         )
-        parser.add_argument(
+        pick = parser.add_mutually_exclusive_group()
+        pick.add_argument(
+            "--branch",
+            action=_TargetBranch,
+            metavar="HF",
+            help="多分支计划中只操作指定的 HF 源分支。"
+            + ("终止、指定锁 ID 和逐路径覆盖时必填" if parser is command else ""),
+        )
+        pick.add_argument(
             "--target-revision",
             action=_TargetBranch,
-            help="MS 目标分支，省略时用 MS 默认分支。"
+            help="单版本计划的 MS 目标分支，省略时用 MS 默认分支。"
             + (
                 "中国站正式启动时自动创建显式指定的缺失分支。"
                 if parser is command
@@ -242,7 +280,9 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     )
     mode = modes.add_mutually_exclusive_group()
     mode.add_argument(
-        "--resume", action="store_true", help="接管本计划的锁并按文件恢复"
+        "--resume",
+        action="store_true",
+        help="接管匹配的锁并按文件恢复。整份多分支计划还会复核已完成分支、继续未启动分支",
     )
     mode.add_argument(
         "--abort",
@@ -295,12 +335,11 @@ def create_parser() -> argparse.ArgumentParser:
     )
     _sync_options(sync, request)
 
-    branches = commands.add_parser(
-        "branches", parents=[request], help="只读列出 HF 或 MS 模型仓库的分支与提交号"
-    )
-    branches.add_argument("uri", help="hf://owner/repo 或 ms://owner/repo")
     show = commands.add_parser("show", help="离线审阅下载或同步计划")
     show.add_argument("plan_file")
+    show.add_argument(
+        "-v", "--verbose", action="store_true", help="展开多分支计划的逐文件清单"
+    )
     return parser
 
 
@@ -327,13 +366,23 @@ def _validate_options(
             repo_id(args.target, "ms")
         except ValueError:
             parser.error("目标仓库应使用 ms://owner/repo")
+    if args.command == "sync":
+        try:
+            if getattr(args, "branches", None):
+                sync_plan.branch_mapping(args.branches)
+            if getattr(args, "branch", None) is not None:
+                revision(args.branch)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.command == "sync" and args.operation == "run":
         if args.abort and args.dry_run:
             parser.error("--abort 不接受 --dry-run。核对锁请用 sync status")
         if args.license_id is not None and not args.create_private:
             parser.error("--license 需与 --create-private 一起使用")
         if (args.resume or args.abort) and (
-            args.create_private or args.overwrite_path or args.allow_batches
+            args.create_private
+            or args.overwrite_path
+            or (args.abort and args.allow_batches)
         ):
             parser.error("恢复或终止时不能改变建仓、覆盖或分批策略")
         if args.run_id is not None and not (args.resume or args.abort):
@@ -417,26 +466,105 @@ def _run_sync(
         raise SystemExit(130 if interrupted else 1) from None
 
 
-def _branches(args: argparse.Namespace) -> None:
-    if not args.uri.startswith(("hf://", "ms://")):
-        raise ValueError("请使用 hf://owner/repo 或 ms://owner/repo 指定模型仓库")
-    with httpx.Client(timeout=args.timeout) as client:
-        site = (
-            HuggingFace(client, args.uri)
-            if args.uri.startswith("hf://")
-            else ModelScope(client, args.uri)
+def _member_args(args: argparse.Namespace, source: str | None) -> argparse.Namespace:
+    scoped = copy(args)
+    scoped.branch = source
+    return scoped
+
+
+def _run_branches(
+    args: argparse.Namespace, client: httpx.Client, ms: ModelScope, plan: dict
+) -> None:
+    """Select members by HF name and keep commands consistent with their mapping."""
+    if args.target_revision is not None:
+        raise ValueError("多分支计划已固定目标映射。请用 --branch 选择 HF 源分支")
+    group = BranchSync(ms, plan, args.branch)
+    try:
+        if args.operation == "status":
+            report = group.status()
+        elif args.abort:
+            report = group.abort(
+                HuggingFace(client, plan["source"]["uri"]), args.run_id
+            )
+        else:
+            options = TargetOptions(
+                overwrite=args.overwrite_path,
+                create_private=args.create_private,
+                license_id=args.license_id,
+                allow_batches=args.allow_batches,
+            )
+            if args.dry_run:
+                report = group.preview(
+                    options,
+                    transfer_budget=args.transfer_budget,
+                    resume=args.resume,
+                    expected_run_id=args.run_id,
+                )
+            else:
+                report = group.run(
+                    HuggingFace(client, plan["source"]["uri"]),
+                    options,
+                    workers=args.workers or 1,
+                    transfer_budget=args.transfer_budget,
+                    resume=args.resume,
+                    expected_run_id=args.run_id,
+                )
+    except (ValueError, OSError, KeyboardInterrupt) as error:
+        partial = group.partial()
+        out = console(stderr=True)
+        if partial:
+            show_branch_interruption(out, partial)
+        current = group.current
+        if current:
+            out.print(current.source, "→", current.target, style="bold yellow")
+        interrupted = isinstance(error, KeyboardInterrupt)
+        out.print(
+            "同步已中断" if interrupted else f"sync 失败 {error}",
+            style="bold red",
+            soft_wrap=True,
         )
-        tips = site.branches()
-        show_branches(
-            {
-                "uri": site.uri,
-                "site": site.site,
-                "branches": [
-                    {"name": name, "commit": commit}
-                    for name, commit in sorted(tips.items())
-                ],
-            }
-        )
+        if args.operation == "run":
+            # Creation is repository-wide. Preserve the original selection in the
+            # suggested preview, even if the first member triggered the error.
+            advice = NextSteps(
+                _member_args(args, current.source)
+                if current and not isinstance(error, TargetMissing)
+                else args
+            )
+            if isinstance(error, TargetInitialized):
+                advice.review([], initialized=True)
+            else:
+                advice.failure(error, group.executor)
+        raise SystemExit(130 if interrupted else 1) from None
+
+    show_branch_report(report, verbose=args.verbose)
+    if report.get("aborted"):
+        return
+    if report.get("dry_run"):
+        for row in report["branches"]:
+            if row["summary"]["conflicts"] or row["needs_allow_batches"]:
+                NextSteps(_member_args(args, row["source_branch"])).review(
+                    row["files"], batches=row["needs_allow_batches"]
+                )
+        if not report["ready"]:
+            raise SystemExit(2)
+        return
+    for row in report["branches"]:
+        if row["lock"]:
+            NextSteps(_member_args(args, row["source_branch"])).lock_advice(row)
+    if not report["verified"]:
+        raise SystemExit(2)
+
+
+def _save_sync(args: argparse.Namespace, plan: dict, *, compact: bool) -> None:
+    """Publish one complete plan after every requested snapshot was collected."""
+    output = Path(args.output if args.output is not None else _sync_filename(plan))
+    output.write_text(
+        json.dumps(plan, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    sync_plan.show(plan, compact=compact and not args.verbose)
+    console().print("同步计划已保存", str(output), style="green", soft_wrap=True)
 
 
 def _sync(args: argparse.Namespace) -> None:
@@ -444,6 +572,15 @@ def _sync(args: argparse.Namespace) -> None:
     with httpx.Client(timeout=args.timeout) as client:
         if args.operation == "plan":
             hf = HuggingFace(client, args.source)
+            if args.branches or args.all_branches:
+                result = plan_from_branches(
+                    hf,
+                    args.branches,
+                    allow=args.allow_pattern,
+                    ignore=args.ignore_pattern,
+                )
+                _save_sync(args, result, compact=True)
+                return
             refs = args.revision or [None]
             for ref in refs:
                 result = plan_from_hf(
@@ -452,21 +589,27 @@ def _sync(args: argparse.Namespace) -> None:
                     allow=args.allow_pattern,
                     ignore=args.ignore_pattern,
                 )
-                output = Path(
-                    args.output if args.output is not None else _sync_filename(result)
-                )
-                output.write_text(
-                    json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                sync_plan.show(result, compact=len(refs) > 1 and not args.verbose)
-                console().print(
-                    "同步计划已保存", str(output), style="green", soft_wrap=True
-                )
+                _save_sync(args, result, compact=len(refs) > 1)
             return
 
         plan = sync_plan.validate_plan(read_plan(args.plan_file))
-        if plan["schema_version"] == sync_plan.SCHEMA_VERSION:
+        if (
+            getattr(args, "resume", False)
+            and args.allow_batches
+            and (
+                plan["schema_version"] != sync_plan.BRANCH_VERSION
+                or args.branch is not None
+            )
+        ):
+            console(stderr=True).print(
+                "已有同步的分批策略不能改变。恢复整份多分支计划时 --allow-batches 只适用于未启动分支。",
+                style="red",
+            )
+            raise SystemExit(2)
+        if plan["schema_version"] in (
+            sync_plan.SCHEMA_VERSION,
+            sync_plan.BRANCH_VERSION,
+        ):
             if args.target is None:
                 console(stderr=True).print(
                     "请在同步计划后指定目标仓库 ms://owner/repo", style="red"
@@ -478,6 +621,13 @@ def _sync(args: argparse.Namespace) -> None:
                 raise ValueError("旧同步计划已固定目标仓库和分支，请省略目标参数")
             target = plan["target"]["uri"]
         ms = ModelScope(client, target)
+        if plan["schema_version"] == sync_plan.BRANCH_VERSION:
+            _run_branches(args, client, ms, plan)
+            return
+        if args.branch is not None:
+            raise ValueError(
+                "--branch 仅适用于多分支计划。单版本计划请用 --target-revision"
+            )
         if args.operation == "run":
             report = _run_sync(args, client, ms, plan)
             if report is None:
@@ -561,12 +711,14 @@ def main() -> None:
     try:
         if args.command == "download":
             _download(args)
-        elif args.command == "branches":
-            _branches(args)
         elif args.command == "show":
             plan = read_plan(args.plan_file)
             if plan.get("kind") == "sync":
-                sync_plan.show(sync_plan.validate_plan(plan))
+                sync_plan.show(
+                    sync_plan.validate_plan(plan),
+                    compact=plan.get("schema_version") == sync_plan.BRANCH_VERSION
+                    and not args.verbose,
+                )
             else:
                 show_plan(args.plan_file)
         else:

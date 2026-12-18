@@ -3,7 +3,16 @@
 from collections import Counter
 
 from .ms import ModelScope
-from .snapshot import TargetLocked, TargetOptions, bind_target, compare
+from .snapshot import Snapshot, TargetLocked, TargetOptions, bind_target, compare
+
+
+def budget_status(budget: int | None, required: int, pending: int) -> str:
+    """Compare an invocation budget to mandatory and negotiable source reads."""
+    if budget is None:
+        return "unlimited"
+    if budget < required:
+        return "insufficient"
+    return "uncertain" if budget < required + pending else "sufficient"
 
 
 def _file(row: dict, replay: bool, completed: int) -> dict:
@@ -40,13 +49,16 @@ def preview(
     transfer_budget: int | None = None,
     resume: bool = False,
     expected_run_id: str | None = None,
+    observed: Snapshot | None = None,
 ) -> dict:
     """Project a normal start or a matching checkpoint without taking ownership."""
     if resume and options != TargetOptions(branch=options.branch):
         raise ValueError("恢复预演时不能改动原同步策略")
     if not resume and expected_run_id is not None:
         raise ValueError("指定 RUN_ID 时必须明确恢复")
-    bound, snap = bind_target(ms, plan, options, recovery=resume, preview=True)
+    bound, snap = bind_target(
+        ms, plan, options, recovery=resume, preview=True, observed=observed
+    )
     lock = snap.require_lock(bound, expected_run_id) if resume else None
     if not resume and snap.control.lock:
         raise TargetLocked(snap.head.branch)
@@ -120,16 +132,11 @@ def preview(
         issues.append(
             f"需要 {batches} 批内容提交。确认允许中间版本可见后加 --allow-batches。"
         )
-    if transfer_budget is None:
-        budget_status = "unlimited"
-    elif transfer_budget < required:
-        budget_status = "insufficient"
+    status = budget_status(transfer_budget, required, pending)
+    if status == "insufficient":
         issues.append("读取预算低于必读量，执行会因预算不足停止。")
-    elif transfer_budget < required + pending:
-        budget_status = "uncertain"
+    elif status == "uncertain":
         warnings.append("预算能否满足首轮读取取决于 MS 能复用多少 LFS 对象。")
-    else:
-        budget_status = "sufficient"
     if not ms.headers:
         warnings.append("当前匿名预演。实际同步需要 MODELSCOPE_API_TOKEN。")
     return {
@@ -165,7 +172,7 @@ def preview(
         else None,
         "needs_allow_batches": needs_consent,
         "transfer_budget": transfer_budget,
-        "budget_status": budget_status,
+        "budget_status": status,
         "summary": {
             "create": counts["CREATE"],
             "update": counts["UPDATE"],

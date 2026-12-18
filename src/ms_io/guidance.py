@@ -58,7 +58,9 @@ class NextSteps:
         words.append(path)
         if args.target:
             words.append(args.target)
-            if self.branch:
+            if getattr(args, "branch", None) is not None:
+                words.extend(["--branch", args.branch])
+            elif self.branch:
                 words.extend(["--target-revision", self.branch])
         if args.timeout != 60:
             words.extend(["--timeout", str(args.timeout)])
@@ -136,6 +138,10 @@ class NextSteps:
                 self.out.print(
                     "文件一致，尚未确认同步完成。请核对成功记录和锁。", style="yellow"
                 )
+        self.lock_advice(report)
+
+    def lock_advice(self, report: dict) -> None:
+        """Offer takeover only for a confirmed matching lock."""
         lock = report["lock"]
         if lock and lock.get("matches_plan", True):
             self._recovery(lock["run_id"], resume=not report["extra"])

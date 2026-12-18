@@ -1,6 +1,6 @@
 """Read-only planning and file comparison against a pinned target snapshot."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from ..plans import selected
 from .attributes import ATTRIBUTES, is_initial_template, permits_rules
@@ -12,6 +12,8 @@ from .plan import (
     CREATION_LICENSES,
     SCHEMA_VERSION,
     BatchConsentRequired,
+    branch_mapping,
+    make_branch_plan,
     make_plan,
     make_source_plan,
     outside_hash,
@@ -34,6 +36,15 @@ class Snapshot:
     tree: Tree
     control: Control
     new_branch: NewBranch | None = None
+    _origin: "Snapshot | None" = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def origin(self, ms: ModelScope, head: Head) -> "Snapshot":
+        """Reuse only the fixed historical tree for this observed lock or success."""
+        if self._origin is None or self._origin.head != head:
+            self._origin = snapshot_at(ms, head, known=self.control)
+        return self._origin
 
     @property
     def missing_repo(self) -> bool:
@@ -269,6 +280,46 @@ def plan_from_hf(
     )
 
 
+def plan_from_branches(
+    hf: HuggingFace,
+    specs: list[str] | None,
+    *,
+    allow: list[str] | None = None,
+    ignore: list[str] | None = None,
+) -> dict:
+    """Pin all requested heads from one advertisement, then read by full commit."""
+    selected_branches = branch_mapping(specs) if specs is not None else None
+    tips = hf.branches()
+    if selected_branches is None:
+        selected_branches = branch_mapping(sorted(tips, key=lambda s: (s != "main", s)))
+    missing = [name for name, _ in selected_branches if name not in tips]
+    if missing:
+        raise ValueError("HF 分支不存在，请核对 --branches " + ", ".join(missing))
+    members: list[tuple[str, dict]] = []
+    snapshots: dict[str, tuple[str, Tree, str | None]] = {}
+    for name, destination in selected_branches:
+        tip = tips[name]
+        try:
+            if tip not in snapshots:
+                snapshots[tip] = hf.snapshot_with_license(tip)
+            commit, tree, declared = snapshots[tip]
+            child = make_source_plan(
+                source_uri=hf.uri,
+                source_site=hf.site,
+                ref=name,
+                commit=commit,
+                source=tree,
+                license_id=CREATION_LICENSES.get(declared or ""),
+                allow=allow,
+                ignore=ignore,
+                created_at=members[0][1]["created_at"] if members else None,
+            )
+        except ValueError as exc:
+            raise ValueError(f"HF 分支 {name} 规划失败，{exc}") from exc
+        members.append((destination, child))
+    return make_branch_plan(members)
+
+
 @dataclass(frozen=True)
 class TargetOptions:
     """Execution choices which cannot be inferred from an HF source listing."""
@@ -363,10 +414,9 @@ def _restore(ms: ModelScope, plan: dict, snap: Snapshot) -> dict | None:
     ):
         return None
     policy = binding["policy"]
-    start = snapshot_at(
+    start = snap.origin(
         ms,
         Head(target["branch"], target["visibility"], target["commit"]),
-        known=snap.control,
     )
     restored = bind_snapshot(
         ms,
@@ -393,6 +443,7 @@ def bind_target(
     *,
     recovery: bool,
     preview: bool = False,
+    observed: Snapshot | None = None,
 ) -> tuple[dict, Snapshot]:
     """Pin MS once per invocation, before creation, transfers or lock acquisition."""
     if "target" in plan:
@@ -410,13 +461,19 @@ def bind_target(
         if snap.head.visibility != target["visibility"]:
             raise ValueError("目标可见性与计划不同")
         return plan, snap
-    snap = observe(
+    snap = observed or observe(
         ms,
         options.branch,
         allow_missing=True,
         require_private=options.create_private,
         allow_new_branch=not recovery,
     )
+    if observed is not None and (
+        options.branch != snap.head.branch
+        or (options.create_private and snap.head.visibility != "private")
+        or (recovery and snap.new_branch)
+    ):
+        raise ValueError("预检分支与同步选项不一致")
     if snap.control.lock:
         if not recovery:
             raise TargetLocked(snap.head.branch)

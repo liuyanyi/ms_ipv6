@@ -128,7 +128,7 @@ def resolve_model_branch(site: Site, repo: str, name: str) -> str:
     commit = model_branches(site, repo).get(revision(name))
     if commit is None:
         raise ValueError(
-            f"目标分支 {name} 不存在。请用 ms-io branches ms://{repo} 核对，或先准备独立分支"
+            f"目标分支 {name} 不存在。请核对 ms://{repo} 的分支名，或先准备独立分支"
         )
     return commit
 
@@ -254,7 +254,7 @@ class ModelScope(Site):
         start = self.branch_start(branch, allow_missing=allow_missing)
         if isinstance(start, NewBranch):
             raise ValueError(
-                f"目标分支 {branch} 不存在。请用 ms-io branches {self.uri} 核对"
+                f"目标分支 {branch} 不存在。请核对 {self.uri} 的分支名和原同步计划"
             )
         return start
 

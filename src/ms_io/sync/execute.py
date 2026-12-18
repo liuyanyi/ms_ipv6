@@ -11,7 +11,7 @@ from .hf import HuggingFace
 from .http import CHUNK, RemoteError
 from .model import LOCK, STATE, TOOLS, Head
 from .ms import ModelScope
-from .plan import SCHEMA_VERSION, outside_hash, validate_plan
+from .plan import BRANCH_VERSION, SCHEMA_VERSION, outside_hash, validate_plan
 from .snapshot import (
     Snapshot,
     TargetLocked,
@@ -57,6 +57,8 @@ class Executor:
         options: TargetOptions | None = None,
     ):
         self.original = validate_plan(plan)
+        if self.original["schema_version"] == BRANCH_VERSION:
+            raise ValueError("请通过多分支执行器同步 v4 计划")
         check_sites(hf, ms, self.original)
         self.options = options or TargetOptions()
         if "target" in self.original and self.options != TargetOptions():
@@ -69,7 +71,9 @@ class Executor:
         self.workers = workers
         self.transfer_budget = transfer_budget
 
-    def _begin_attempt(self, *, recovery: bool) -> None:
+    def _begin_attempt(
+        self, *, recovery: bool, expected_start: Snapshot | None = None
+    ) -> None:
         """Only the remote checkpoint survives a previous run, including cancellation."""
         if not self.ms.headers:
             raise ValueError("同步写入需要 MODELSCOPE_API_TOKEN")
@@ -77,8 +81,20 @@ class Executor:
         self.branch_created = False
         if recovery and self.options != TargetOptions(branch=self.options.branch):
             raise ValueError("恢复或终止时不能改动原同步策略")
+        # A full unchanged tip pins the previously checked files and control
+        # records. New refs have a separate absence guard immediately before push.
+        if (
+            expected_start is not None
+            and not expected_start.new_branch
+            and not expected_start.unchanged(self.ms)
+        ):
+            raise ValueError("目标分支或仓库在多分支预检后发生变化，请重新核对")
         self.plan, self.current = bind_target(
-            self.ms, self.original, self.options, recovery=recovery
+            self.ms,
+            self.original,
+            self.options,
+            recovery=recovery,
+            observed=expected_start,
         )
         self._configure_transfer()
         self.run_id = secrets.token_hex(16)
@@ -422,13 +438,19 @@ class Executor:
         self._check_outside(self.completed)
         return report
 
-    def run(self, *, resume: bool = False, expected_run_id: str | None = None) -> dict:
+    def run(
+        self,
+        *,
+        resume: bool = False,
+        expected_run_id: str | None = None,
+        expected_start: Snapshot | None = None,
+    ) -> dict:
         """Start an unlocked plan or explicitly resume a matching checkpoint."""
         wall = time.monotonic()
         cpu = time.process_time()
         if expected_run_id is not None and not resume:
             raise ValueError("指定 RUN_ID 时必须明确恢复或终止")
-        self._begin_attempt(recovery=resume)
+        self._begin_attempt(recovery=resume, expected_start=expected_start)
         summary = self.plan["summary"]
         if summary["blocked"] or summary["conflicts"] or summary["extra"]:
             details = "，".join(

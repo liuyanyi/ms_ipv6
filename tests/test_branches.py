@@ -1,13 +1,10 @@
 """Branch discovery and publication through the CLI, with independent branch heads."""
 
-import io
 import json
 
 import httpx
 import pytest
-from rich.console import Console
 
-from ms_io.console import show_branches
 from ms_io.plans import read_plan
 from ms_io.sync.model import LOCK, STATE
 
@@ -24,7 +21,7 @@ def test_multi_revision_plan_pins_each_ref_and_never_contacts_ms(
     for name, tip in hub.hf_branches.items():
         hub.hf[tip] = {name + ".bin": name.encode()}
     intro = cli("sync", "plan", SOURCE, "-o", "default.json")
-    assert "ms-io branches" in intro
+    assert "--all-branches" in intro
     hub.requests.clear()
     result = cli(
         "sync",
@@ -84,51 +81,19 @@ def test_multi_revision_invalid_options_fail_before_any_requests(
     assert not peer[0].requests and not list(tmp_path.iterdir())
 
 
-def test_branches_read_only_never_mix_platforms_or_tags(peer, cli, monkeypatch):
-    hub, _ = peer
+def test_branch_discovery_is_internal_only(peer, cli):
+    hub, client = peer
+    hf, ms = hub.connect(client)
     hub.hf_branches = {"gb202": "b" * 40, "device/中文": "c" * 40}
     hub.branches["gpu/a"] = hub.head
-    with monkeypatch.context() as env:
-        env.setenv("MODELSCOPE_ENDPOINT", "invalid")
-        env.setenv("FORCE_COLOR", "1")
-        hf = json.loads(cli("branches", SOURCE))
-    assert hf == {
-        "uri": SOURCE,
-        "site": "https://hf.test",
-        "branches": [
-            {"name": "device/中文", "commit": "c" * 40},
-            {"name": "gb202", "commit": "b" * 40},
-            {"name": "main", "commit": SOURCE_SHA},
-        ],
-    }
-    monkeypatch.setenv("HF_ENDPOINT", "invalid")
-    ms = json.loads(cli("branches", TARGET))
-    assert ms["branches"] == [
-        {"name": name, "commit": hub.head} for name in ("gpu/a", "master")
-    ]
+    cli("branches", SOURCE, exit_code=2)
+    assert not hub.requests
+    assert hf.branches() == {"main": SOURCE_SHA, **hub.hf_branches}
+    assert ms.branches() == hub.branches
     assert [(r.method, r.url.path) for r in hub.requests] == [
         ("GET", "/api/models/test/model/refs"),
         ("GET", "/api/v1/models/test/copy/revisions"),
     ]
-    old = len(hub.requests)
-    for uri in (
-        "org/repo",
-        "https://example.com",
-        "ms://org/repo?token=secret",
-        "hf://org/repo/branch",
-    ):
-        assert not cli("branches", uri, exit_code=1)
-    assert len(hub.requests) == old
-    stream = io.StringIO()
-    out = Console(
-        file=stream, width=96, force_terminal=True, color_system=None, markup=False
-    )
-    monkeypatch.setattr("ms_io.console.console", lambda: out)
-    show_branches(hf)
-    show_branches(ms)
-    assert (
-        "device/中文" in stream.getvalue() and "--target-revision" in stream.getvalue()
-    )
 
 
 @pytest.mark.parametrize("uri", [SOURCE, TARGET])
@@ -136,7 +101,7 @@ def test_branches_read_only_never_mix_platforms_or_tags(peer, cli, monkeypatch):
     "issue", ["duplicate", "zero", "truncated", "invalid", "short", "missing"]
 )
 def test_incomplete_or_ambiguous_branch_lists_stop_without_partial_output(
-    peer, cli, uri, issue
+    peer, uri, issue
 ):
     hub, _ = peer
     name = "../bad" if issue == "invalid" else "gpu"
@@ -158,10 +123,10 @@ def test_incomplete_or_ambiguous_branch_lists_stop_without_partial_output(
             }
         }
     hub.fail = lambda req: httpx.Response(200, json=data)
-    result = cli("branches", uri, capture=True, exit_code=1)
-    assert (
-        not result.out and "branches 失败" in result.err and "secret" not in result.err
-    )
+    hf, ms = hub.connect(peer[1])
+    with pytest.raises(ValueError) as err:
+        (hf if uri == SOURCE else ms).branches()
+    assert "secret" not in str(err.value)
 
 
 def test_hf_branch_with_tag_ref_or_next_page_fails(peer, cli):
@@ -172,12 +137,12 @@ def test_hf_branch_with_tag_ref_or_next_page_fails(peer, cli):
         ]
     }
     hub.fail = lambda req: httpx.Response(200, json=data)
-    assert not cli("branches", SOURCE, exit_code=1)
+    assert not cli("sync", "plan", SOURCE, "--all-branches", exit_code=1)
     data["branches"][0]["ref"] = "refs/heads/gpu"
     hub.fail = lambda req: httpx.Response(
         200, json=data, headers={"Link": '<https://elsewhere.test/>; rel="next"'}
     )
-    assert not cli("branches", SOURCE, exit_code=1)
+    assert not cli("sync", "plan", SOURCE, "--all-branches", exit_code=1)
     assert len(hub.requests) == 2
 
 
@@ -235,7 +200,7 @@ def test_missing_or_copied_branch_never_adopts_control_or_falls_back(
     cli("sync", "plan", SOURCE, "-o", plan)
     args = ("sync", plan, TARGET, "--target-revision", "new")
     error = cli(*args, "--create-private", exit_code=1, capture=True)
-    assert "ms-io branches" in error.err and not hub.commits
+    assert "目标分支 new 不存在" in error.err and not hub.commits
     cli("sync", plan, TARGET, "--transfer-budget", "0", exit_code=1)
     hub.branches["new"] = hub.head
     hub.requests.clear()

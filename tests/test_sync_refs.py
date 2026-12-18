@@ -2,7 +2,6 @@
 
 import base64
 import hashlib
-import json
 import zlib
 
 import httpx
@@ -82,7 +81,7 @@ def use_git(hub, monkeypatch, respond):
     hub.fail = intercept
 
 
-def test_ms_git_lists_only_complete_branch_refs(peer, cli, monkeypatch):
+def test_ms_git_lists_only_complete_branch_refs(peer, monkeypatch):
     hub, _ = peer
     extra = packet(b"c" * 40 + b" refs/heads/gpu/a\n")
     tag = packet(b"e" * 40 + b" refs/tags/gpu/a\n")
@@ -91,10 +90,8 @@ def test_ms_git_lists_only_complete_branch_refs(peer, cli, monkeypatch):
         monkeypatch,
         lambda: advertisement(SERVICE + HEAD + MASTER + extra + tag + b"0000"),
     )
-    assert json.loads(cli("branches", TARGET))["branches"] == [
-        {"name": "gpu/a", "commit": "c" * 40},
-        {"name": "master", "commit": "b" * 40},
-    ]
+    _, ms = hub.connect(peer[1])
+    assert ms.branches() == {"gpu/a": "c" * 40, "master": "b" * 40}
     assert len(hub.requests) == 1
 
 
