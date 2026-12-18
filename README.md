@@ -50,63 +50,116 @@ ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads
 
 ## HF → ModelScope 同步（实验性）
 
-只支持模型仓库。**先用 HF 地址生成计划，再在执行或查询时指定 MS 地址。** `sync plan` 只读 HF 元数据，无需 MS 地址和令牌。同一份计划可以带到另一台机器，也能用于多个目标仓。下面用公开仓的 LFS 权重演示只读核对。
+目前只支持模型仓库。`sync plan` 只读 HF 元数据，固定源提交、文件范围和建仓许可。先保存计划，预演、执行和核验时再指定 MS 仓库。可以把同一份计划带到另一台机器，或用于多个目标。
+
+| 想了解什么 | 命令 | 访问范围 |
+|---|---|---|
+| 这次选了哪些源文件 | `ms-io show PLAN` | 离线读计划 |
+| 现在执行会改哪些文件、要读多少数据 | `ms-io sync PLAN TARGET --dry-run` | 只读 MS 元数据和 `.sync/` 控制文件 |
+| 目标文件是否一致、这次同步是否完成 | `ms-io sync status PLAN TARGET` | 只读 MS 元数据和 `.sync/` 控制文件 |
+
+### 在公开仓试用只读命令
 
 ```bash
-ms-io sync plan hf://Qwen/Qwen3-0.6B --allow-pattern model.safetensors -o sync__review.json
+ms-io sync plan hf://Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --allow-pattern model.safetensors --allow-pattern tokenizer.json -o sync__review.json
 ms-io show sync__review.json
+ms-io sync sync__review.json ms://Qwen/Qwen3-0.6B --dry-run
 ms-io sync status sync__review.json ms://Qwen/Qwen3-0.6B
 ```
 
-下载和同步都可以省略 `-o`。例如 `ms-io sync plan hf://Qwen/Qwen3-0.6B` 会在当前目录生成 `sync__Qwen__Qwen3-0.6B__<计划ID前12位>.json`，命令末尾会显示实际路径。脚本需要固定文件名时使用 `-o`。
+这四步不下载模型正文，也不写仓库。[实测](docs/s0.md#v3-只读规划与目标核对)中两个 LFS 文件均为 `SKIP`，预计 HF 读取量为 0。`status` 报告 `verified=true`、`completed=false`。文件已一致，目标没有这份新计划的成功记录。
 
-`sync status` 只访问 MS，按计划逐个核对目标文件，输出 JSON。文件一致返回 `0`。缺失、多出、内容不同或无法核验时返回 `2`，仍会列出差异、锁和基线。要确认同步已完成，同时检查 `verified=true`、`baseline_recorded=true` 和 `lock=null`。
+**判断整次同步是否完成看 `completed`。** 它要求文件一致、本计划的成功基线对应当前提交、当前无锁。`status` 退出码只表示文件核验结果。一致返回 0，缺失、多出、内容不同或无法核验返回 2，仍可读取 JSON 中的锁和差异。
 
-中国站通过同站点的 `.git/info/refs` HTTPS 请求确认分支头，无需安装 Git。执行报告中的 `commit_count` 与[分段耗时](docs/sync.md#核验与报告)可用于定位等待。符合条件的小批次可将锁与内容一起提交，核验通过后再记录成功并解锁。详见[提交次数](docs/sync.md#提交次数)和[小文件实测](docs/s0.md#小文件提交合并实测)。
+预演在终端用 Rich 展示动作、冲突路径和读取量。超过 12 条时默认只列需核对的路径，加 `-v` 展开。重定向预演输出可取得全部文件的 JSON。`sync` 正式执行和 `sync status` 的标准输出仍为 JSON。命令提示写到标准错误，详见[预演与预算](docs/modelscope-io.md#只读预演)。
 
-**每份新计划都重新发布 HF 普通 Git 文件，只有 HF LFS 文件可根据目标快照跳过或按对象去重。** 普通文件在执行时读取，校验 Git 对象 ID 并计算 SHA-256。若 MS 用 LFS 存储它并确认对象已存在，仍提交文件引用，可省去 PUT。已提交批次恢复时无需重传，同一份成功计划在原提交上重放也只做核验。MS 端核验只用 API 提供的文件大小与 SHA-256。
+### 用私有仓同步两个小文件
 
-若普通文件尚无本计划的上传记录，`status` 可以判断路径和大小，同大小文件可能列入 `unverifiable`。首次接管同名且同大小的普通文件会检查原始内容是否相同。内容不同则停止，保留目标文件。详见[冲突与接管](docs/sync.md#从快照生成计划)。
-
-下面只同步两个小文件。请将执行和查询命令的目标 URI 换成**自己管理的独立私有测试仓**。同步从环境读取 `MODELSCOPE_API_TOKEN` 和可选 `HF_TOKEN` 或 `HUGGINGFACE_API_TOKEN`。在 Git 工作区复制 `.env.example` 为 `.env`，仅在副本中填写令牌，通过 uv 显式加载。不要提交令牌、真实计划或实验回执。
+把 `ms://my-org/isolated-test` 换成自己管理的独立私有仓。同步写入使用 `MODELSCOPE_API_TOKEN`，HF 可用 `HF_TOKEN` 或 `HUGGINGFACE_API_TOKEN`。在源码工作区将 `.env.example` 复制为 `.env`，只在副本中填写凭据。以下示例用 uv 显式加载。不要提交令牌、真实计划或实验回执。
 
 ```bash
 uv run --no-sync --env-file .env ms-io sync plan hf://Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --allow-pattern config.json --allow-pattern LICENSE -o sync__test.json
-ms-io show sync__test.json
-uv run --no-sync --env-file .env ms-io sync sync__test.json ms://my-org/isolated-test --target-revision master --workers 1 --transfer-budget 12K
+uv run --no-sync --env-file .env ms-io sync sync__test.json ms://my-org/isolated-test --create-private --transfer-budget 12K --dry-run
+```
+
+确认目标、许可和预算后，去掉 `--dry-run` 正式执行。
+
+```bash
+uv run --no-sync --env-file .env ms-io sync sync__test.json ms://my-org/isolated-test --create-private --transfer-budget 12K
 uv run --no-sync --env-file .env ms-io sync status sync__test.json ms://my-org/isolated-test
 ```
 
-`show` 显示源版本、建仓许可、文件清单和首轮读取与上传上界。执行时才根据 MS 目标快照和上次成功清单确定冲突、跳过及发布批次。冲突会在写入前列出。实际流量还包括提交编码、元数据和重试。即使所有模型文件都能跳过，首次执行同步也会写入目标 `.sync/`。额外文件会保留并导致严格核验失败。分批、创建私有仓和覆盖指定冲突的操作见[同步命令](docs/modelscope-io.md)。
+这两个文件合计 12,069 字节，`12K` 为 12,288 字节。`--transfer-budget` 接受整数字节或 `512K`、`128M`、`1.5G` 等写法，大小写均可，按 1024 进位，向下取整到字节。所有线程共享预算，每次尝试按整个文件预留，含内联和重试。**预算设为 0 仍可能建仓、写锁或提交。只读预演请用 `--dry-run`。**
 
-### 同步中断后
+### 第一次同步完整模型
 
-**同一目标分支同时只允许一个发布进程。** 一个进程可用 `--workers 4` 并行传文件。普通 `sync` 遇到已有锁就停止。以下命令假定凭据已加载到当前环境。若使用 `.env`，请沿用上面的 `uv run --no-sync --env-file .env` 前缀。先运行 `ms-io sync status sync__test.json ms://my-org/isolated-test`，确认旧进程已停止且 `lock.matches_plan` 为 true，再按目的选择一项操作。
-
-| 目的 | 命令 | 结果 |
-|---|---|---|
-| 继续原计划 | `ms-io sync sync__test.json ms://my-org/isolated-test --resume` | 接管锁，按已提交批次恢复，严格核验成功后自动解锁 |
-| 终止本次同步 | `ms-io sync sync__test.json ms://my-org/isolated-test --abort` | 只移除这份计划的锁，已提交文件和旧成功基线保留。下次启动重新检查目标 |
-
-恢复和终止都要求存在匹配的锁。若在准备小文件时中断且尚未提交，确认旧进程已停、无锁且目标符合预期后直接重跑原命令。自动化脚本可加 `--run-id RUN_ID` 指定刚刚查询到的 `lock.run_id`，持有者变化时命令会停止。`--abort` 不会关闭另一台机器上的进程。HTTP 提交仍有[并发限制](docs/sync.md#http-发布的单写者约束)。
-
-[文件级续传](docs/sync.md#文件级续传)先核对已提交的批次，完整上传的对象重新确认可用后复用，未传完的文件从头重传。
-
-### 同步预算与仓库选项
-
-示例中两份文件合计 12,069 字节，`12K` 的预算是 12,288 字节。`--transfer-budget` 接受整数字节数或 `512K`、`128M`、`1.5G` 等写法。K、M、G 不区分大小写，按 1024 进位，不足一字节的部分向下取整。每次尝试前按整份文件预留，所有线程共享预算，包含内联文件和重试。设为 0 仍可能写锁和提交。只读核对用 `sync status`。
-
-HF 普通文件在 MS 上可能需要用 LFS 存储。客户端逐个暂存这类文件，超过 8 MiB 时使用系统临时目录，处理完关闭并清理。HF LFS 权重仍直接流式传输。
-
-若需创建私有仓，在执行时加 `--create-private`。
+后续示例假设凭据已在环境中。使用 `.env` 时给每条命令加上 `uv run --no-sync --env-file .env` 前缀。换成你管理的目标地址，省略路径筛选即可选择完整模型。
 
 ```bash
-ms-io sync sync__test.json ms://my-org/new-model --create-private --transfer-budget 12K
+ms-io sync plan hf://Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca -o sync__full.json
+ms-io show sync__full.json
+ms-io sync sync__full.json ms://my-org/qwen-mirror --create-private --transfer-budget 2G --dry-run
 ```
 
-规划时从 HF 元数据识别许可并写入 `license`，不下载 README 或 LICENSE。执行时只有在确认缺仓后才创建。若许可无法唯一识别，先核对源许可，再给执行命令加 `--license ID`。已有仓库的权限和许可保持不变。新仓自动生成的 README.md 和 `.gitattributes` 如果均在同步范围外，工具会保留它们并继续。若有初始化文件在范围内，先停止，请用 `sync status` 核对。
+`--create-private` 将目标限定为私有仓。已有私有仓可继续，已有公开仓或内部可见仓会停止。只有正式执行、带令牌确认缺仓且许可明确后才会新建私有仓。预演按空仓估计。许可未识别时，核对源仓许可，再在预演和执行时加 `--license ID`。
 
-在中国站私有仓实测时，LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。若已有仓库的 `.gitattributes` 在同步范围外且能核实原文，新计划自动允许 MS 为本批 LFS 文件精确追加规则。其他范围外变化仍会停止同步。范围内的 `.gitattributes` 与普通文件一样严格核验，详见[规则检查](docs/sync.md#数据传输与发布)。普通文本可能被平台转换换行，严格核验仍以源原始字节为准。
+确认可接受预计流量及目标变更后再执行。`2G` 是示例预算，按实际可用额度调整。若提示需要分批，审阅中间版本可见的影响后，在预演和执行时都加 `--allow-batches`。
+
+```bash
+ms-io sync sync__full.json ms://my-org/qwen-mirror --create-private --transfer-budget 2G --workers 4
+ms-io sync status sync__full.json ms://my-org/qwen-mirror
+```
+
+若新仓自动生成的 `README.md`、`.gitattributes` 等文件在同步范围内，命令会在建仓后停止并列出路径。本次尚未写锁，先用 `status` 核对。仅当下列两条路径确实冲突且你允许用 HF 版本覆盖时，才使用这个示例。检查通过后去掉 `--dry-run` 普通启动。若初始化文件都在范围外，工具会保留它们并继续。
+
+```bash
+ms-io sync sync__full.json ms://my-org/qwen-mirror --create-private --transfer-budget 2G --overwrite-path README.md --overwrite-path .gitattributes --dry-run
+```
+
+### 跟进 HF 的最新版本
+
+确认上一次已完成并保留原计划。用新文件名重新规划，不传 `--revision` 即固定 HF 当前默认分支的最新提交。省略 `-o` 会按 `sync__源仓ID__计划ID前12位.json` 自动命名，并打印路径。
+
+```bash
+ms-io sync plan hf://Qwen/Qwen3-0.6B -o sync__latest.json
+ms-io sync sync__latest.json ms://my-org/qwen-mirror --create-private --transfer-budget 2G --dry-run
+```
+
+新计划每次都重新读取和发布 HF 普通 Git 文件。只有 HF LFS 文件可以按目标摘要跳过或按对象去重。普通文件转 MS LFS 后即使可复用对象、省去 PUT，仍需从 HF 重读。重新运行已成功的原计划且目标提交未变时只做核验。
+
+若 MS 上的 `README.md` 被单独修改，预演会列出 `CONFLICT`。只在核对后允许覆盖该文件时添加 `--overwrite-path README.md`，再次预演。若无冲突则省略该选项。`BLOCKED` 需要先解决证据不足等问题。`EXTRA` 会保留，导致严格核验失败，需先核对同步范围。详见[三方比较](docs/sync.md#从快照生成计划)。
+
+```bash
+# 仅适用于已确认要覆盖 README.md 的情况
+ms-io sync sync__latest.json ms://my-org/qwen-mirror --create-private --transfer-budget 2G --overwrite-path README.md --dry-run
+ms-io sync sync__latest.json ms://my-org/qwen-mirror --create-private --transfer-budget 2G --overwrite-path README.md
+ms-io sync status sync__latest.json ms://my-org/qwen-mirror
+```
+
+### 非默认分支中断后恢复
+
+**同一目标分支同时只允许一个发布进程。** 一个进程可用 `--workers 4` 并行传文件。以下独立示例假定中断任务从一开始就在已有的 `staging` 分支上运行。接手机器需保留原计划和目标地址，每条命令都指定原分支。
+
+```bash
+ms-io sync status sync__latest.json ms://my-org/qwen-mirror --target-revision staging
+```
+
+- `completed=true` 时已完成。无锁且未完成时，确认旧进程已停、目标符合预期，再按原参数普通启动。
+- `lock.matches_plan=true` 时，确认旧进程已停止，再从下面两项中选择一项。把 `RUN_ID` 替换为刚查到的 `lock.run_id`，或直接使用 CLI 打印的带 ID 命令。持有者变化时会停止。
+- 锁不匹配时，核对原计划、仓库和分支。重新规划会产生新 ID，无法接管旧锁。
+
+| 目的 | 命令 |
+|---|---|
+| 按已提交文件恢复，预算按剩余额度填写 | `ms-io sync sync__latest.json ms://my-org/qwen-mirror --target-revision staging --resume --run-id RUN_ID --transfer-budget 2G` |
+| 终止本次同步并移除锁，保留已提交文件和旧基线 | `ms-io sync sync__latest.json ms://my-org/qwen-mirror --target-revision staging --abort --run-id RUN_ID` |
+
+`--abort` 不会关闭远端进程。[文件级续传](docs/sync.md#文件级续传)会重新确认完整对象，未传完且仍需上传的文件从头重传。首次接管同名同大小的普通文件若在执行时发现内容不同，会留下锁。决定覆盖前先终止并解锁，再以 `--overwrite-path` 预演，最后普通启动。
+
+### 站点和传输说明
+
+中国站通过同站点的 `.git/info/refs` HTTPS 请求确认分支头，无需安装 Git。私有仓 LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。HF 普通文件转 MS LFS 时逐个暂存，超过 8 MiB 使用系统临时目录。HF LFS 权重直接流式传输。
+
+MS 目标文件核验依赖 API 提供的大小和 SHA-256。普通文件的预期摘要在执行时计算，尚无本计划的记录时同大小文件可能列入 `unverifiable`。文本换行转换仍按原始字节严格核验。范围外 `.gitattributes` 的追加检查、[提交次数](docs/sync.md#提交次数)、[分段耗时](docs/sync.md#核验与报告)与[单写者约束](docs/sync.md#http-发布的单写者约束)见[同步设计](docs/sync.md)。实测见[小文件提交合并](docs/s0.md#小文件提交合并实测)。
 
 ## 从 ms-ipv6 迁移
 
