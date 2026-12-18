@@ -10,12 +10,13 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from ..plans import canonical, parse_json
-from .git_refs import branch_tip
+from .git_refs import branch_tips
 from .http import RemoteError, Site, origin, unwrap
 from .model import (
     File,
     Head,
     Tree,
+    add_branch,
     endpoint,
     file_path,
     hex_id,
@@ -147,27 +148,36 @@ class ModelScope(Site):
             if branch is not None
             else info.get("DefaultBranch") or info.get("Revision")
         )
-        commit = (
-            branch_tip(self, self.repo, name)
-            if self.site in GIT_REF_SITES
-            else self._api_tip(name)
-        )
+        commit = self.branches().get(name)
+        if commit is None:
+            raise ValueError(
+                f"目标分支 {name} 不存在。请用 ms-io branches {self.uri} 核对，或先准备独立分支"
+            )
         return Head(
             name, {1: "private", 3: "internal", 5: "public"}[visibility], commit
         )
 
-    def _api_tip(self, name: str) -> str:
-        """Resolve a branch on sites using the REST revision list."""
-        refs = self._data(self.base + "/revisions").get("RevisionMap")
-        branches = refs.get("Branches") if isinstance(refs, dict) else None
-        if not isinstance(branches, list) or not all(
-            isinstance(b, dict) for b in branches
+    def branches(self) -> dict[str, str]:
+        """Use the same authoritative branch listing for discovery and publishing."""
+        if self.site in GIT_REF_SITES:
+            return branch_tips(self, self.repo)
+        data = self._data(self.base + "/revisions")
+        refs = data.get("RevisionMap")
+        if not isinstance(refs, dict):
+            raise ValueError("缺少目标分支清单")
+        branches = refs.get("Branches")
+        if not isinstance(branches, list) or any(
+            section.get(k)
+            for section in (data, refs)
+            for k in ("HasMore", "NextPage", "Truncated", "NextPageToken")
         ):
             raise ValueError("缺少目标分支清单")
-        hits = [b for b in branches if b.get("Revision") == name]
-        if len(hits) != 1:
-            raise ValueError(f"无法唯一确定目标分支 {name}")
-        return hex_id(hits[0].get("Sha"), 40)
+        tips: dict[str, str] = {}
+        for item in branches:
+            if not isinstance(item, dict):
+                raise ValueError("目标分支清单无效")
+            add_branch(tips, item.get("Revision"), item.get("Sha"))
+        return tips
 
     def tree(self, commit: str) -> Tree:
         """Walk from the root. Never probe an unlisted directory or accept a truncated page."""

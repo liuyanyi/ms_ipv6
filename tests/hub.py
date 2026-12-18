@@ -42,10 +42,11 @@ class Hub:
             }
         }
         self.ref = SOURCE_SHA
+        self.hf_branches = {}
         self.hf_metadata = {}
         self.visibility = 1
         self.exists = True
-        self.branches = ["master"]
+        self.branches = {}
         self.commits = []
         self.update({})
         self.fail = None
@@ -54,20 +55,26 @@ class Hub:
         self.unauthorized = False
         self.no_digest = set()
 
-    def update(self, changes: dict) -> None:
+    @property
+    def head(self):
+        return self.branches["master"]
+
+    def update(self, changes: dict, branch="master") -> str:
         """Simulate another writer with an immutable new commit."""
-        data = self.history[self.head].copy() if self.history else {}
-        self.head = f"{len(self.history) + 1:040x}"
+        data = self.history[self.branches[branch]].copy() if self.history else {}
+        commit = f"{len(self.history) + 1:040x}"
         for path, value in changes.items():
             if value is None:
                 del data[path]
             else:
-                data[path] = (value, self.head, False)
-        self.history[self.head] = data
+                data[path] = (value, commit, False)
+        self.history[commit] = data
+        self.branches[branch] = commit
+        return commit
 
-    def files(self) -> dict:
+    def files(self, branch="master") -> dict:
         """Read the visible target tree without redirects or stale caches."""
-        return {k: v[0] for k, v in self.history[self.head].items()}
+        return {k: v[0] for k, v in self.history[self.branches[branch]].items()}
 
     def connect(self, client: httpx.Client) -> tuple[HuggingFace, ModelScope]:
         """Bind the provider clients to the mocked HTTP peer."""
@@ -85,6 +92,30 @@ class Hub:
             assert r.headers["authorization"] == "Bearer hf-secret"
             assert "cookie" not in r.headers
             assert r.method == "GET"
+            if path == "/api/models/test/model/refs":
+                return httpx.Response(
+                    200,
+                    json={
+                        "branches": [
+                            {
+                                "name": name,
+                                "ref": "refs/heads/" + name,
+                                "targetCommit": tip,
+                            }
+                            for name, tip in {
+                                "main": self.ref,
+                                **self.hf_branches,
+                            }.items()
+                        ],
+                        "tags": [
+                            {
+                                "name": "main",
+                                "ref": "refs/tags/main",
+                                "targetCommit": "d" * 40,
+                            }
+                        ],
+                    },
+                )
             if path.startswith("/api/models/test/model/tree/"):
                 commit = path.split("/")[-1]
                 rows = []
@@ -108,12 +139,14 @@ class Hub:
                     headers={"x-repo-commit": commit},
                 )
             assert path.startswith("/api/models/test/model")
+            ref = path.partition("/revision/")[2]
+            tip = self.hf_branches.get(ref, ref if ref in self.hf else self.ref)
             return httpx.Response(
                 200,
                 json={
                     **self.hf_metadata,
-                    "sha": self.ref,
-                    "siblings": [{"rfilename": p} for p in self.hf[self.ref]],
+                    "sha": tip,
+                    "siblings": [{"rfilename": p} for p in self.hf[tip]],
                 },
             )
         if r.url.host == "upload.test":
@@ -145,7 +178,8 @@ class Hub:
             data = {
                 "RevisionMap": {
                     "Branches": [
-                        {"Revision": name, "Sha": self.head} for name in self.branches
+                        {"Revision": name, "Sha": tip}
+                        for name, tip in self.branches.items()
                     ],
                     "Tags": [{"Revision": "v0", "Sha": self.head}],
                 }
@@ -196,8 +230,9 @@ class Hub:
             payload = json.loads(r.content)
             label = payload["commit_message"].split(" ")[1]
             self.commits.append(payload)
-            self.update({})
-            tree = self.history[self.head]
+            branch = path.partition("/commit/")[2]
+            commit = self.update({}, branch)
+            tree = self.history[commit]
             for action in payload["actions"]:
                 name = action["path"]
                 assert (name in tree) == (action["action"] != "create"), name
@@ -213,10 +248,10 @@ class Hub:
                 assert len(raw) == action["size"]
                 if self.normalize:
                     raw = raw.replace(b"\r\n", b"\n")
-                tree[name] = (raw, self.head, lfs)
+                tree[name] = (raw, commit, lfs)
             if label in self.lose:
                 raise httpx.ReadTimeout("signed-secret")
-            data = {"CommitId": self.head}
+            data = {"CommitId": commit}
         else:
             assert path.startswith("/api/v1/models/test/")
             data = {

@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from urllib.parse import quote
 
 from .http import Site
+from .model import add_branch
 
 ADVERTISEMENT = "application/x-git-upload-pack-advertisement"
 MAX_REF_BYTES = 8 * 1024 * 1024
@@ -29,22 +30,19 @@ def _packets(data: bytearray) -> Iterator[bytes | None]:
         pos += length
 
 
-def _branch(data: bytearray, name: str) -> str:
-    """Require an exact refs/heads match and a complete v0 advertisement."""
+def _branches(data: bytearray) -> dict[str, str]:
+    """Read only refs/heads from a complete v0 advertisement."""
     packets = _packets(data)
     if (
         next(packets, None) != b"# service=git-upload-pack"
         or next(packets, b"") is not None
     ):
         raise ValueError("Git 引用服务标识无效")
-    wanted = b"refs/heads/" + name.encode()
-    found = None
+    found: dict[str, str] = {}
     for index, line in enumerate(packets):
         if line is None:
             if any(True for _ in packets):
                 raise ValueError("Git 引用响应含多余记录")
-            if found is None:
-                raise ValueError(f"无法唯一确定目标分支 {name}")
             return found
         ref, nul, capabilities = line.partition(b"\0")
         if bool(nul) != (index == 0) or b"\0" in capabilities or b"\n" in line:
@@ -52,14 +50,13 @@ def _branch(data: bytearray, name: str) -> str:
         oid, _, path = ref.partition(b" ")
         if not re.fullmatch(rb"[0-9a-f]{40}", oid) or not path or b" " in path:
             raise ValueError("Git 引用缺少有效提交号或名称")
-        if path == wanted:
-            if found is not None or oid == b"0" * 40:
-                raise ValueError(f"无法唯一确定目标分支 {name}")
-            found = oid.decode("ascii")
+        if path.startswith(b"refs/heads/"):
+            name = path.removeprefix(b"refs/heads/").decode("utf-8")
+            add_branch(found, name, oid.decode("ascii"))
     raise ValueError("Git 引用响应未结束")
 
 
-def branch_tip(ms: Site, repo: str, name: str) -> str:
+def branch_tips(ms: Site, repo: str) -> dict[str, str]:
     """Use the same site and token as the model API, without login or redirects."""
     url = f"{ms.site}/{quote(repo)}.git/info/refs?service=git-upload-pack"
     credentials = {}
@@ -83,4 +80,4 @@ def branch_tip(ms: Site, repo: str, name: str) -> str:
             if len(data) + len(block) > MAX_REF_BYTES:
                 raise ValueError("Git 引用响应过大")
             data.extend(block)
-        return _branch(data, name)
+        return _branches(data)

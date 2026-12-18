@@ -281,6 +281,12 @@ def read_control(
         raise ValueError("成功基线不完整")
     state = _read(ms, tree, commit, STATE, known.state)
     manifest = _read(ms, tree, commit, MANIFEST, known.manifest)
+    target = state.get("target")
+    if isinstance(target, dict) and target.get("branch") != branch:
+        raise ValueError(
+            "成功记录不属于当前分支。请核对 --target-revision，"
+            "新分支应从未包含其他分支 .sync/ 记录的提交建立"
+        )
     if state.keys() - {"binding"} != {
         "format",
         "plan_id",

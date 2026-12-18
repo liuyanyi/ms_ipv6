@@ -1,6 +1,7 @@
 """Branch discovery, publication checks and timing with no network access."""
 
 import base64
+import json
 
 import httpx
 import pytest
@@ -77,6 +78,22 @@ def use_git(hub, monkeypatch, respond):
             return respond()
 
     hub.fail = intercept
+
+
+def test_ms_git_lists_only_complete_branch_refs(peer, cli, monkeypatch):
+    hub, _ = peer
+    extra = packet(b"c" * 40 + b" refs/heads/gpu/a\n")
+    tag = packet(b"e" * 40 + b" refs/tags/gpu/a\n")
+    use_git(
+        hub,
+        monkeypatch,
+        lambda: advertisement(SERVICE + HEAD + MASTER + extra + tag + b"0000"),
+    )
+    assert json.loads(cli("branches", TARGET))["branches"] == [
+        {"name": "gpu/a", "commit": "c" * 40},
+        {"name": "master", "commit": "b" * 40},
+    ]
+    assert len(hub.requests) == 1
 
 
 def current(hub):

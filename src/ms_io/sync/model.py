@@ -76,6 +76,15 @@ def hex_id(value: Any, length: int = 64) -> str:
     return value
 
 
+def add_branch(branches: dict[str, str], name: object, commit: object) -> None:
+    """Accept only one complete, usable tip per branch, never tags or placeholders."""
+    ref = revision(name)
+    sha = hex_id(commit, 40)
+    if ref in branches or sha == "0" * 40:
+        raise ValueError(f"无法唯一确定分支 {ref} 的提交")
+    branches[ref] = sha
+
+
 def file_path(path: object) -> str:
     """Validate POSIX repository paths, independently of the local OS."""
     if (

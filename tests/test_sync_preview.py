@@ -302,7 +302,7 @@ def test_resume_preview_counts_only_pending_batches_and_keeps_owner(
     peer, cli, tmp_path, monkeypatch
 ):
     hub, _ = peer
-    hub.branches.append("stage/gpu")
+    hub.branches["stage/gpu"] = hub.head
     monkeypatch.setattr("ms_io.sync.plan.MAX_ACTIONS", 3)
     hub.hf[hub.ref] = {
         "01.txt": b"ab",
@@ -315,7 +315,7 @@ def test_resume_preview_counts_only_pending_batches_and_keeps_owner(
     cli("sync", "plan", SOURCE, "-o", path)
     args = ("sync", path, TARGET, "--target-revision", "stage/gpu")
     cli(*args, "--allow-batches", "--transfer-budget", "5", exit_code=1)
-    before = hub.files()
+    before = hub.files("stage/gpu")
     lock = json.loads(before[LOCK])
     assert lock["completed"] == 1
     owner = lock["run_id"]
@@ -351,12 +351,12 @@ def test_resume_preview_counts_only_pending_batches_and_keeps_owner(
         assert "01.txt" in broken.err
         hub.no_digest.clear()
     assert_metadata_only(hub)
-    assert hub.files() == before
+    assert hub.files("stage/gpu") == before
     done = json.loads(
         cli(*args, "--resume", "--run-id", owner, "--transfer-budget", "9")
     )
     assert done["completed"] and done["read_bytes"] == counts["read_upper_bytes"]
-    assert LOCK not in hub.files()
+    assert LOCK not in hub.files("stage/gpu")
 
 
 def test_resume_preview_requires_matching_plan_and_no_policy_change(

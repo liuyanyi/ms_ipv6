@@ -15,7 +15,7 @@ from loguru import logger
 from modelscope_hub import HubError
 
 from . import __version__
-from .console import console, show_download_preview, show_preview
+from .console import console, show_branches, show_download_preview, show_preview
 from .download.downloader import ModelScopeDownloader
 from .download.plan import preview_download, repository_id, show_plan
 from .guidance import NextSteps
@@ -263,6 +263,10 @@ def create_parser() -> argparse.ArgumentParser:
     )
     _sync_options(sync, request)
 
+    branches = commands.add_parser(
+        "branches", parents=[request], help="只读列出 HF 或 MS 模型仓库的分支与提交号"
+    )
+    branches.add_argument("uri", help="hf://owner/repo 或 ms://owner/repo")
     show = commands.add_parser("show", help="离线审阅下载或同步计划")
     show.add_argument("plan_file")
     return parser
@@ -363,6 +367,28 @@ def _run_sync(
         )
         NextSteps(args).failure(error, executor)
         raise SystemExit(130 if interrupted else 1) from None
+
+
+def _branches(args: argparse.Namespace) -> None:
+    if not args.uri.startswith(("hf://", "ms://")):
+        raise ValueError("请使用 hf://owner/repo 或 ms://owner/repo 指定模型仓库")
+    with httpx.Client(timeout=args.timeout) as client:
+        site = (
+            HuggingFace(client, args.uri)
+            if args.uri.startswith("hf://")
+            else ModelScope(client, args.uri)
+        )
+        tips = site.branches()
+        show_branches(
+            {
+                "uri": site.uri,
+                "site": site.site,
+                "branches": [
+                    {"name": name, "commit": commit}
+                    for name, commit in sorted(tips.items())
+                ],
+            }
+        )
 
 
 def _sync(args: argparse.Namespace) -> None:
@@ -483,6 +509,8 @@ def main() -> None:
     try:
         if args.command == "download":
             _download(args)
+        elif args.command == "branches":
+            _branches(args)
         elif args.command == "show":
             plan = read_plan(args.plan_file)
             if plan.get("kind") == "sync":

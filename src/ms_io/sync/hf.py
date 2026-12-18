@@ -8,7 +8,16 @@ from urllib.parse import quote, urljoin, urlsplit
 import httpx
 
 from .http import Site, origin
-from .model import File, Tree, file_path, hex_id, repo_id, revision, validate_paths
+from .model import (
+    File,
+    Tree,
+    add_branch,
+    file_path,
+    hex_id,
+    repo_id,
+    revision,
+    validate_paths,
+)
 
 
 def _declared_license(info: dict) -> str | None:
@@ -46,6 +55,30 @@ class HuggingFace(Site):
         self.uri = uri
         self.repo = repo_id(uri, "hf")
         self.base = "/api/models/" + quote(self.repo)
+
+    def branches(self) -> dict[str, str]:
+        """Discover named source branches without reading any model files."""
+        data, headers = self.api(self.base + "/refs")
+        branches = data.get("branches") if isinstance(data, dict) else None
+        if (
+            not isinstance(branches, list)
+            or "next" in headers.get("link", "").lower()
+            or headers.get("x-next-page")
+            or headers.get("x-has-more") == "true"
+            or any(
+                data.get(k)
+                for k in ("hasMore", "nextPage", "truncated", "nextPageToken")
+            )
+        ):
+            raise ValueError("HF 分支清单无效或不完整")
+        tips: dict[str, str] = {}
+        for item in branches:
+            if not isinstance(item, dict):
+                raise ValueError("HF 分支信息无效")
+            if item.get("ref") != "refs/heads/" + revision(item.get("name")):
+                raise ValueError("HF 分支引用与名称不一致")
+            add_branch(tips, item["name"], item.get("targetCommit"))
+        return tips
 
     def snapshot(self, ref: str | None) -> tuple[str, Tree]:
         """Return the pinned file listing without requiring a license."""

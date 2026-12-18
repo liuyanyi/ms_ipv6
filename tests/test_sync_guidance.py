@@ -87,9 +87,9 @@ def test_conflict_review_retains_overrides_and_never_turns_preview_into_write(
     peer, model, cli
 ):
     hub, _ = peer
-    hub.branches.append("staging")
+    hub.branches["staging"] = hub.head
     hub.hf[hub.ref] = {"-x.txt": b"new", "file [red] $data.txt": b"newer"}
-    hub.update(dict.fromkeys(hub.hf[hub.ref], b"old text"))
+    hub.update(dict.fromkeys(hub.hf[hub.ref], b"old text"), "staging")
     path = model()
     args = (
         "sync",
@@ -153,14 +153,14 @@ def test_matching_status_offers_recovery_foreign_and_stale_locks_do_not(
     peer, model, cli, tmp_path
 ):
     hub, _ = peer
-    hub.branches.append("stage/v2")
+    hub.branches["stage/v2"] = hub.head
     path = model()
     args = ("sync", path, TARGET, "--target-revision", "stage/v2")
     stopped = cli(
         *args, "--transfer-budget", "0", "--workers", "3", exit_code=1, capture=True
     )
     status, resume, abort = commands(stopped.err)
-    lock = json.loads(hub.files()[LOCK])
+    lock = json.loads(hub.files("stage/v2")[LOCK])
     assert "--resume" in resume and "--abort" in abort and "stage/v2" in status
     assert "stage/v2" in abort and "stage/v2" in resume
     assert lock["run_id"] in abort and lock["run_id"] in resume
@@ -191,7 +191,7 @@ def test_matching_status_offers_recovery_foreign_and_stale_locks_do_not(
     current = json.loads(now.out)["lock"]["run_id"]
     retry, stop = commands(now.err)
     assert current != lock["run_id"] and current in retry and current in stop
-    assert json.loads(cli(*retry))["completed"] and LOCK not in hub.files()
+    assert json.loads(cli(*retry))["completed"] and LOCK not in hub.files("stage/v2")
 
 
 @pytest.mark.parametrize("phase", ["before_lock", "during_put", "unconfirmed_commit"])

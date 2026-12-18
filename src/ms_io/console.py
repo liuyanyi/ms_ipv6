@@ -55,6 +55,21 @@ def _size(size: int) -> str:
     return f"{size} B"
 
 
+def show_branches(result: dict) -> None:
+    """List actual branch names. Never infer a default from a shared commit."""
+    out = console()
+    if not out.is_terminal:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    branches = result["branches"]
+    out.print(result["uri"], f"共 {len(branches)} 个分支", style="bold cyan")
+    plan_rows(out, ("分支", "提交"), ((r["name"], r["commit"]) for r in branches))
+    if result["uri"].startswith("hf://"):
+        out.print("用 sync plan --revision 选择 HF 分支。执行时单独指定 MS 目标分支。")
+    else:
+        out.print("下载用 download plan --revision，同步及核对用 --target-revision。")
+
+
 def show_download_preview(result: dict, *, verbose: bool) -> None:
     """Report planned local actions without exposing signed download URLs."""
     out = console()
@@ -134,7 +149,7 @@ def show_preview(result: dict, *, verbose: bool) -> None:
     source, target = result["source"], result["target"]
     summary, baseline = result["summary"], result["baseline"]
     out.print("只读预演 · 未写入目标，未读取模型正文", style="bold cyan")
-    out.print("HF", source["uri"], source["commit"])
+    out.print("HF", source["uri"], source["revision"] or "default", source["commit"])
     out.print("MS", target["uri"], target["branch"], target["visibility"])
     if result["create_private"]:
         out.print("待建私有仓 · 许可", result["license"])
