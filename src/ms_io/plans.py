@@ -3,6 +3,7 @@
 import fnmatch
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -50,6 +51,38 @@ def read_plan(path: str) -> dict:
     if not isinstance(plan, dict):
         raise ValueError("计划必须为 JSON 对象")
     return plan
+
+
+def revision(value: object) -> str:
+    """Check a branch, tag or user-supplied revision before URL encoding."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or ".." in value
+        or "@{" in value
+        or value.startswith("-")
+        or any(
+            not p or p.startswith(".") or p.endswith((".lock", "."))
+            for p in value.split("/")
+        )
+        or re.search(r"[\x00-\x20\x7f~^:?*%#\\\[]", value)
+    ):
+        raise ValueError("分支或版本名无效")
+    return value
+
+
+def plan_filename(kind: str, repo: str, ref: str | None, identifier: str) -> str:
+    """Keep branch names readable without treating remote names as local paths."""
+    stem = f"{kind}__{repo.replace('/', '__')}"
+    if ref is not None:
+        label = re.sub(r"[^\w.-]", "_", revision(ref))[:48]
+        stem += f"__{label}"
+    if ref is not None or kind == "sync":
+        stem += f"__{identifier[:12]}"
+    name = stem + ".json"
+    if len(name.encode("utf-8")) > 255:
+        return f"{kind}__{identifier}.json"
+    return name
 
 
 def patterns(values: str | list[str] | None) -> list[str]:

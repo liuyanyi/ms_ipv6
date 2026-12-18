@@ -83,6 +83,19 @@ def preview(
     state = snap.control.state
     issues = []
     warnings = []
+    ref = plan["source"]["revision"]
+    if (
+        not resume
+        and not replay
+        and "target" not in plan
+        and options.branch is None
+        and ref
+        and ref not in (plan["source"]["commit"], snap.head.branch)
+    ):
+        warnings.append(
+            f"HF 版本 {ref} 将写入 MS 默认分支 {snap.head.branch}。"
+            "如需其他目标分支，请指定 --target-revision。"
+        )
     if creating:
         warnings.append("按空私有仓预估。建仓后如有范围内的初始化文件，同步会先停止。")
     if replay:

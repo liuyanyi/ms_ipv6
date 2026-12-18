@@ -97,6 +97,41 @@ def parse_offer(data: dict, sha: str, size: int) -> str | None:
     return url
 
 
+def model_branches(site: Site, repo: str) -> dict[str, str]:
+    """Resolve branch tips using the same endpoint and credentials as the model API."""
+    if site.site in GIT_REF_SITES:
+        return branch_tips(site, repo)
+    data = unwrap(site.api("/api/v1/models/" + quote(repo) + "/revisions")[0])
+    if not isinstance(data, dict):
+        raise ValueError("ModelScope 响应缺少数据对象")
+    refs = data.get("RevisionMap")
+    if not isinstance(refs, dict):
+        raise ValueError("缺少目标分支清单")
+    branches = refs.get("Branches")
+    if not isinstance(branches, list) or any(
+        section.get(k)
+        for section in (data, refs)
+        for k in ("HasMore", "NextPage", "Truncated", "NextPageToken")
+    ):
+        raise ValueError("缺少目标分支清单")
+    tips: dict[str, str] = {}
+    for item in branches:
+        if not isinstance(item, dict):
+            raise ValueError("目标分支清单无效")
+        add_branch(tips, item.get("Revision"), item.get("Sha"))
+    return tips
+
+
+def resolve_model_branch(site: Site, repo: str, name: str) -> str:
+    """Resolve one exact branch. Never fall back to the default branch or a tag."""
+    commit = model_branches(site, repo).get(revision(name))
+    if commit is None:
+        raise ValueError(
+            f"目标分支 {name} 不存在。请用 ms-io branches ms://{repo} 核对，或先准备独立分支"
+        )
+    return commit
+
+
 class ModelScope(Site):
     """Read fixed snapshots and write to one explicitly selected repository."""
 
@@ -148,36 +183,14 @@ class ModelScope(Site):
             if branch is not None
             else info.get("DefaultBranch") or info.get("Revision")
         )
-        commit = self.branches().get(name)
-        if commit is None:
-            raise ValueError(
-                f"目标分支 {name} 不存在。请用 ms-io branches {self.uri} 核对，或先准备独立分支"
-            )
+        commit = resolve_model_branch(self, self.repo, name)
         return Head(
             name, {1: "private", 3: "internal", 5: "public"}[visibility], commit
         )
 
     def branches(self) -> dict[str, str]:
-        """Use the same authoritative branch listing for discovery and publishing."""
-        if self.site in GIT_REF_SITES:
-            return branch_tips(self, self.repo)
-        data = self._data(self.base + "/revisions")
-        refs = data.get("RevisionMap")
-        if not isinstance(refs, dict):
-            raise ValueError("缺少目标分支清单")
-        branches = refs.get("Branches")
-        if not isinstance(branches, list) or any(
-            section.get(k)
-            for section in (data, refs)
-            for k in ("HasMore", "NextPage", "Truncated", "NextPageToken")
-        ):
-            raise ValueError("缺少目标分支清单")
-        tips: dict[str, str] = {}
-        for item in branches:
-            if not isinstance(item, dict):
-                raise ValueError("目标分支清单无效")
-            add_branch(tips, item.get("Revision"), item.get("Sha"))
-        return tips
+        """Read the same branch tips used by downloads and publication guards."""
+        return model_branches(self, self.repo)
 
     def tree(self, commit: str) -> Tree:
         """Walk from the root. Never probe an unlisted directory or accept a truncated page."""

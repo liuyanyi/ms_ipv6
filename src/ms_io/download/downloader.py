@@ -6,6 +6,7 @@ Core functionality for ModelScope downloads
 import hashlib
 import json
 import os
+import re
 import socket
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -20,7 +21,10 @@ from loguru import logger
 from modelscope_hub import FileInfo, HubApi, HubConfig, NotExistError
 from tqdm import tqdm
 
-from ..plans import patterns, selected
+from ..plans import patterns, plan_filename, selected
+from ..plans import revision as validate_revision
+from ..sync.http import Site
+from ..sync.ms import resolve_model_branch
 from ..utils import (
     create_forced_ipv6_session,
     create_ipv4_session,
@@ -859,6 +863,7 @@ class ModelScopeDownloader:
         *,
         repo_type: Literal["auto", "model", "dataset"] = "auto",
         repo_id: str,
+        revision: str | None = None,
         output: str | None = None,
         token: str | None = None,
         allow_pattern: str | list[str] | None = None,
@@ -870,6 +875,7 @@ class ModelScopeDownloader:
         Args:
             repo_type: 仓库类型，默认 "auto"；也可指定 "model" 或 "dataset"。
             repo_id: 仓库ID，如 "user/repo"
+            revision: 指定 MS 版本。显式指定模型分支时解析到完整提交。
             output: 计划文件输出路径（.json）。若未提供，默认输出到
                     repo_type__<repo_id>（将 repo_id 中的 '/' 替换为 '__'）.json。
             token: 可选的 ModelScope API Token；默认使用环境变量或 Hub 客户端保存的凭据。
@@ -883,6 +889,7 @@ class ModelScopeDownloader:
             raise ValueError("repo_type 仅支持 'auto'、'model' 或 'dataset'")
 
         repo_id = repository_id(repo_id)
+        ref = validate_revision(revision) if revision is not None else "master"
         config = HubConfig(token=token)
         api = HubApi(config=config)
         if repo_type == "auto":
@@ -915,11 +922,17 @@ class ModelScopeDownloader:
             endpoint = api.resolve_endpoint_for_read(repo_id, repo_type=repo_type)
         api = HubApi(config=config, endpoint=endpoint)
         cookies = api.get_cookies()
-        revision = "master"
+        resolved = ref
+        if repo_type == "model" and revision is not None:
+            if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                with httpx.Client(timeout=60) as client:
+                    site = Site(client, endpoint, config.token, ms=True)
+                    resolved = resolve_model_branch(site, repo_id, ref)
+            logger.info("固定模型版本 {} → {}", ref, resolved)
         headers = {"Snapshot": "True"} if repo_type == "model" else None
         # 模型和数据集统一查询；分页与大目录遍历由 Hub 客户端处理。
         repo_files = api.list_repo_files(
-            repo_id, repo_type, revision=revision, recursive=True
+            repo_id, repo_type, revision=resolved, recursive=True
         )
         logger.info(f"获取到 {len(repo_files)} 个文件条目")
 
@@ -943,7 +956,7 @@ class ModelScopeDownloader:
             remote_path = f.path
             # HubApi 尚无顶层 URL 构造方法，复用其 legacy 客户端的 URL 编码。
             url = api.legacy.get_download_url(
-                repo_id, repo_type, remote_path, revision=revision
+                repo_id, repo_type, remote_path, revision=resolved
             )
             rel_path = remote_path
             # 传入 headers/cookies 以获得与 API 一致的跳转行为
@@ -973,7 +986,7 @@ class ModelScopeDownloader:
             "repo_id": repo_id,
             "repo_type": repo_type,
             "endpoint": endpoint,
-            "revision": revision,
+            "revision": ref,
             "file_count": len(plan_files),
             "files": plan_files,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -982,14 +995,14 @@ class ModelScopeDownloader:
             "source": f"ms://{repo_id}",
         }
 
+        if repo_type == "model" and revision is not None:
+            plan["commit"] = resolved
         plan_files.sort(key=lambda entry: entry["path"])
         validate_files(plan)
         plan["plan_id"] = plan_id(plan)
 
-        # 计算默认输出路径：repo_type__<repo_id替换为__>.json（不创建子目录）
         if not output:
-            sanitized = repo_id.replace("/", "__")
-            output = f"{repo_type}__{sanitized}.json"
+            output = plan_filename(repo_type, repo_id, revision, plan["plan_id"])
 
         plan_path = os.path.abspath(output)
         out_dir = os.path.dirname(plan_path)

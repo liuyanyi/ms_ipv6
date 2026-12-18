@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..download.plan import repository_id
+from ..plans import revision as revision
 
 LOCK = ".sync/lock.json"
 STATE = ".sync/state.json"
@@ -45,24 +46,6 @@ def endpoint(value: str) -> str:
     if parsed.port == 0 or not parsed.hostname:
         raise ValueError("站点端口或域名无效")
     return value.rstrip("/").lower()
-
-
-def revision(value: object) -> str:
-    """Check a branch, tag or user-supplied revision before URL encoding."""
-    if (
-        not isinstance(value, str)
-        or not value
-        or ".." in value
-        or "@{" in value
-        or value.startswith("-")
-        or any(
-            not p or p.startswith(".") or p.endswith((".lock", "."))
-            for p in value.split("/")
-        )
-        or re.search(r"[\x00-\x20\x7f~^:?*%#\\\[]", value)
-    ):
-        raise ValueError("分支或版本名无效")
-    return value
 
 
 def hex_id(value: Any, length: int = 64) -> str:

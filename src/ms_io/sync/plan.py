@@ -562,7 +562,7 @@ def validate_plan(plan: dict) -> dict:
         raise ValueError("同步计划结构无效") from None
 
 
-def show(plan: dict) -> None:
+def show(plan: dict, *, compact: bool = False) -> None:
     """Display every decision and all unknowns, without network access."""
     src = plan["source"]
     out = console()
@@ -586,6 +586,15 @@ def show(plan: dict) -> None:
         line(
             "仅含 HF 源清单。指定 ms://owner/repo 并加 --dry-run，可预演冲突、跳过与发布批次。"
         )
+        if src["revision"] is not None:
+            line("MS 目标分支独立选择。省略 --target-revision 将使用 MS 默认分支。")
+        elif not any(f["source"]["storage"] == "lfs" for f in plan["files"]):
+            line(
+                f"当前范围未发现 LFS 文件。可用 ms-io branches {src['uri']} 检查其他分支。",
+                style="yellow",
+            )
+        if compact:
+            return
         plan_rows(
             out,
             ("传输", "HF 存储", "字节", "路径", "原因"),

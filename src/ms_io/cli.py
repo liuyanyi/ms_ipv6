@@ -19,7 +19,7 @@ from .console import console, show_branches, show_download_preview, show_preview
 from .download.downloader import ModelScopeDownloader
 from .download.plan import preview_download, repository_id, show_plan
 from .guidance import NextSteps
-from .plans import read_plan
+from .plans import plan_filename, read_plan, revision
 from .sync import plan as sync_plan
 from .sync.execute import Executor, check_sites
 from .sync.hf import HuggingFace
@@ -66,6 +66,21 @@ class _CommandParser(argparse.ArgumentParser):
         return super().parse_known_args(argv, namespace)
 
 
+class _TargetBranch(argparse.Action):
+    """Repeated destinations must not silently select the last branch."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest) is not None:
+            parser.error("一次只可指定一个 --target-revision。请按目标分支分别执行")
+        setattr(namespace, self.dest, values)
+
+
 def _planner(
     command: _CommandParser, common: argparse.ArgumentParser, description: str
 ) -> argparse.ArgumentParser:
@@ -89,6 +104,12 @@ def _download_options(command: _CommandParser, common: argparse.ArgumentParser) 
         help="仓库类型，省略时自动识别",
     )
     plan.add_argument("repo_id", help="ms://owner/repo 或 owner/repo")
+    plan.add_argument(
+        "--revision",
+        action="append",
+        metavar="REF",
+        help="MS 模型分支或完整提交，数据集版本。默认 master。可重复，每个版本生成独立计划",
+    )
     plan.add_argument(
         "-o", "--output", help="计划文件路径，默认按仓库类型和仓库 ID 命名"
     )
@@ -141,11 +162,10 @@ def _transfer_budget(value: str) -> int:
 
 def _sync_filename(plan: dict) -> str:
     """Keep separate plans available for review and recovery."""
-    source = plan["source"]["uri"].removeprefix("hf://").replace("/", "__")
-    name = f"sync__{source}__{plan['plan_id'][:12]}.json"
-    if len(name.encode("utf-8")) > 255:
-        return f"sync__{plan['plan_id']}.json"
-    return name
+    source = plan["source"]
+    return plan_filename(
+        "sync", source["uri"].removeprefix("hf://"), source["revision"], plan["plan_id"]
+    )
 
 
 def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> None:
@@ -158,7 +178,12 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     plan.add_argument(
         "-o", "--output", help="输出同步计划 JSON，默认按源仓和计划 ID 命名"
     )
-    plan.add_argument("--revision", help="源分支、标签或完整提交")
+    plan.add_argument(
+        "--revision",
+        action="append",
+        metavar="REF",
+        help="HF 分支、标签或完整提交。可重复，每个版本生成独立计划",
+    )
 
     status = command.add_operation(
         "status",
@@ -171,7 +196,9 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
             "target", nargs="?", help="目标 ms://owner/repo。仅 v1/v2 旧计划省略"
         )
         parser.add_argument(
-            "--target-revision", help="目标分支，省略时使用仓库默认分支"
+            "--target-revision",
+            action=_TargetBranch,
+            help="已有的 MS 目标分支。省略时使用 MS 默认分支，独立于源版本",
         )
 
     command.add_argument(
@@ -278,6 +305,18 @@ def _validate_options(
     workers = getattr(args, "workers", None)
     if getattr(args, "timeout", 1) < 1 or (workers is not None and workers < 1):
         parser.error("--workers 和 --timeout 必须为正整数")
+    if args.operation == "plan" and args.revision:
+        if len(args.revision) > 1 and args.output is not None:
+            parser.error(
+                "指定多个 --revision 时请省略 -o/--output，每个版本自动生成独立计划"
+            )
+        if len(set(args.revision)) != len(args.revision):
+            parser.error("请勿重复指定同一个 --revision")
+        for ref in args.revision:
+            try:
+                revision(ref)
+            except ValueError as exc:
+                parser.error(str(exc))
     if args.command == "sync" and getattr(args, "target", None) is not None:
         try:
             repo_id(args.target, "ms")
@@ -396,23 +435,25 @@ def _sync(args: argparse.Namespace) -> None:
     with httpx.Client(timeout=args.timeout) as client:
         if args.operation == "plan":
             hf = HuggingFace(client, args.source)
-            result = plan_from_hf(
-                hf,
-                ref=args.revision,
-                allow=args.allow_pattern,
-                ignore=args.ignore_pattern,
-            )
-            output = Path(
-                args.output if args.output is not None else _sync_filename(result)
-            )
-            output.write_text(
-                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            sync_plan.show(result)
-            console().print(
-                "同步计划已保存", str(output), style="green", soft_wrap=True
-            )
+            refs = args.revision or [None]
+            for ref in refs:
+                result = plan_from_hf(
+                    hf,
+                    ref=ref,
+                    allow=args.allow_pattern,
+                    ignore=args.ignore_pattern,
+                )
+                output = Path(
+                    args.output if args.output is not None else _sync_filename(result)
+                )
+                output.write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                sync_plan.show(result, compact=len(refs) > 1 and not args.verbose)
+                console().print(
+                    "同步计划已保存", str(output), style="green", soft_wrap=True
+                )
             return
 
         plan = sync_plan.validate_plan(read_plan(args.plan_file))
@@ -454,18 +495,20 @@ def _download(args: argparse.Namespace) -> None:
     downloader = ModelScopeDownloader(use_ipv4=args.operation == "run")
     if args.operation == "plan":
         try:
-            plan_path = downloader.generate_plan(
-                repo_type=args.repo_type,
-                repo_id=repository_id(args.repo_id),
-                output=args.output,
-                token=args.token,
-                allow_pattern=args.allow_pattern,
-                ignore_pattern=args.ignore_pattern,
-            )
+            for ref in args.revision or [None]:
+                plan_path = downloader.generate_plan(
+                    repo_type=args.repo_type,
+                    repo_id=repository_id(args.repo_id),
+                    revision=ref,
+                    output=args.output,
+                    token=args.token,
+                    allow_pattern=args.allow_pattern,
+                    ignore_pattern=args.ignore_pattern,
+                )
+                logger.info("下载计划已生成 {}", plan_path)
         except (HubError, ValueError, OSError) as e:
             logger.error("计划生成失败 {}", e)
             raise SystemExit(1) from None
-        logger.info("下载计划已生成 {}", plan_path)
     elif args.operation == "run":
         try:
             summary = downloader.download_from_plan(

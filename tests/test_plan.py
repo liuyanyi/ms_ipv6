@@ -26,6 +26,91 @@ def hub_environment(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
+def test_download_model_revisions_pin_trees_urls_and_output_paths(
+    peer, cli, tmp_path, monkeypatch
+):
+    from ms_io.download.plan import load_plan, plan_id
+
+    hub, _ = peer
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODELSCOPE_HOME", str(tmp_path / "hub"))
+    hub.branches.update({"gpu/台": "b" * 40, "gpu_台": "c" * 40})
+    listings, probes = [], []
+
+    def list_files(session, method, url, **kw):
+        assert method.upper() == "GET" and url.endswith("/repo/files")
+        assert kw["headers"]["Authorization"] == "Bearer ms-secret"
+        listings.append(kw["params"]["Revision"])
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = json.dumps(
+            {"Data": {"Files": [{"Path": "abc+1.bin", "Size": 3}]}}
+        ).encode()
+        return resp
+
+    def probe(url, **kwargs):
+        probes.append(parse_qs(urlparse(url).query))
+
+    monkeypatch.setattr(requests.Session, "request", list_files)
+    monkeypatch.setattr("ms_io.download.downloader._resolve_raw_url", probe)
+    args = ("download", "plan", "model", "ms://test/copy")
+    result = cli(*args, "--revision", "gpu/台", "--revision", "gpu_台")
+    outputs = sorted(tmp_path.glob("model__test__copy__gpu_台__*.json"))
+    assert len(outputs) == 2 and all(p.name in result for p in outputs)
+    assert listings == ["b" * 40, "c" * 40]
+    assert probes == [
+        {"Revision": [sha], "FilePath": ["abc+1.bin"]} for sha in listings
+    ]
+    assert len(hub.requests) == 2 and all(
+        r.url.path.endswith("/revisions") for r in hub.requests
+    )
+    for path in outputs:
+        plan = load_plan(str(path))
+        tip = plan["commit"]
+        assert tip == hub.branches[plan["revision"]]
+        assert "ms-secret" not in path.read_text(encoding="utf-8")
+        assert tip in cli("show", str(path))
+        hub.branches[plan["revision"]] = "f" * 40
+        report = json.loads(
+            cli("download", str(path), "--local-dir", "out", "--dry-run")
+        )
+        assert report["commit"] == tip and not (tmp_path / "out").exists()
+    assert len(hub.requests) == 2
+    cli(*args, "--revision", "d" * 40, "-o", "pinned.json")
+    assert len(hub.requests) == 2 and listings[-1] == "d" * 40
+    pinned = load_plan("pinned.json")
+    pinned["files"][0]["url"] += "&Revision=master"
+    pinned["plan_id"] = plan_id(pinned)
+    Path("pinned.json").write_text(json.dumps(pinned), encoding="utf-8")
+    with pytest.raises(ValueError, match="固定提交"):
+        load_plan("pinned.json")
+    cli(*args, "--revision", "v0", "-o", "tag.json", exit_code=1)
+    assert len(listings) == 3 and not Path("tag.json").exists()
+
+
+def test_download_dataset_revision_does_not_request_model_refs(
+    hub_environment, monkeypatch
+):
+    from modelscope_hub import FileInfo
+
+    calls = []
+
+    def list_files(self, repo, kind, *, revision, recursive):
+        calls.append((repo, kind, revision))
+        return [FileInfo(path="row", size=1)]
+
+    monkeypatch.setattr(HubApi, "list_repo_files", list_files)
+    monkeypatch.setattr(
+        "ms_io.download.downloader._resolve_raw_url", lambda *a, **kw: None
+    )
+    path = ModelScopeDownloader().generate_plan(
+        repo_id="test/set", repo_type="dataset", revision="v1/中文"
+    )
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert calls == [("test/set", "dataset", "v1/中文")] and "commit" not in data
+    assert parse_qs(urlparse(data["files"][0]["url"]).query)["Revision"] == ["v1/中文"]
+
+
 @pytest.mark.parametrize(
     "repo_type,token_source",
     [("model", "anonymous"), ("model", "environment"), ("dataset", "explicit")],

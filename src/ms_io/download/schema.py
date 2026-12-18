@@ -36,6 +36,7 @@ class Plan(TypedDict):
     repo_type: Literal["model", "dataset"]
     endpoint: str
     revision: str
+    commit: NotRequired[str]
     file_count: int
     files: list[PlanFile]
     created_at: str

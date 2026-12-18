@@ -81,6 +81,8 @@ def show_download_preview(result: dict, *, verbose: bool) -> None:
     out.print(
         result["source"] or "-", result["revision"] or "-", "→", result["local_dir"]
     )
+    if result["commit"]:
+        out.print("固定提交", result["commit"])
     out.print(
         f"DOWNLOAD {summary['download']}   OVERWRITE {summary['overwrite']}   "
         f"SKIP {summary['skip']}   BLOCKED {summary['blocked']}"

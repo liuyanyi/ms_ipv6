@@ -14,6 +14,76 @@ from ms_io.sync.model import LOCK, STATE
 from .hub import SOURCE, SOURCE_SHA, TARGET
 
 
+def test_multi_revision_plan_pins_each_ref_and_never_contacts_ms(
+    cli, peer, tmp_path, monkeypatch
+):
+    hub, _ = peer
+    monkeypatch.chdir(tmp_path)
+    hub.hf[SOURCE_SHA] = {"README.md": b"intro"}
+    hub.hf_branches = {"device/a": "b" * 40, "device_a": "c" * 40}
+    for name, tip in hub.hf_branches.items():
+        hub.hf[tip] = {name + ".bin": name.encode()}
+    intro = cli("sync", "plan", SOURCE, "-o", "default.json")
+    assert "ms-io branches" in intro
+    hub.requests.clear()
+    result = cli(
+        "sync",
+        "plan",
+        SOURCE,
+        "--revision",
+        "main",
+        "--revision",
+        "device/a",
+        "--revision",
+        "device_a",
+    )
+    assert ".bin" not in result and "--target-revision" in result
+    paths = list(tmp_path.glob("sync__test__model__*.json"))
+    assert len(paths) == 3 and len(list(tmp_path.glob("*device_a__*.json"))) == 2
+    refs = {}
+    for path in paths:
+        plan = read_plan(str(path))
+        source = plan["source"]
+        refs[source["revision"]] = source["commit"]
+        assert path.name in result and "target" not in plan
+        if source["revision"] == "device/a":
+            hardware = path
+            assert "device/a.bin" in cli("show", str(path))
+    assert refs == {"main": SOURCE_SHA, **hub.hf_branches}
+    assert len(hub.requests) == 6 and all(
+        r.method == "GET" and r.url.host == "hf.test" and r.url.path.startswith("/api/")
+        for r in hub.requests
+    )
+    review = json.loads(cli("sync", str(hardware), TARGET, "--dry-run"))
+    assert review["target"]["branch"] == "master"
+    assert any("device/a" in s and "--target-revision" in s for s in review["warnings"])
+
+
+@pytest.mark.parametrize("group,uri", [("sync", SOURCE), ("download", TARGET)])
+def test_multi_revision_invalid_options_fail_before_any_requests(
+    cli, peer, tmp_path, monkeypatch, group, uri
+):
+    monkeypatch.chdir(tmp_path)
+    args = (group, "plan", uri, "--revision", "gb202", "--revision")
+    for extra in (("gb202",), ("../invalid",), ("main", "-o", "one.json")):
+        cli(*args, *extra, exit_code=2)
+    for op in ((), ("status",)):
+        result = cli(
+            "sync",
+            *op,
+            "any.json",
+            TARGET,
+            "--target-revision",
+            "master",
+            "--target-revision",
+            "gb202",
+            capture=True,
+            exit_code=2,
+        )
+        assert "一个 --target-revision" in result.err
+    assert not peer[0].requests and not list(tmp_path.iterdir())
+
+
 def test_branches_read_only_never_mix_platforms_or_tags(peer, cli, monkeypatch):
     hub, _ = peer
     hub.hf_branches = {"gb202": "b" * 40, "device/中文": "c" * 40}

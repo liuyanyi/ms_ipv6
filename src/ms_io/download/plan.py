@@ -1,15 +1,16 @@
 """Shared validation for download plan creation, inspection and execution."""
 
 import os
+import re
 import stat
 from pathlib import Path
 from typing import cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from loguru import logger
 
 from ..console import console, plan_rows
-from ..plans import digest, read_plan
+from ..plans import digest, read_plan, revision
 from .schema import Plan
 
 LEGACY_WARNING = "旧版下载计划未固定提交，请核对来源和文件摘要"
@@ -40,6 +41,16 @@ def plan_id(plan: Plan) -> str:
 
 
 def validate_files(plan: Plan) -> None:
+    if "commit" in plan:
+        if (
+            plan.get("repo_type") != "model"
+            or not isinstance(plan["commit"], str)
+            or not re.fullmatch("[0-9a-f]{40}", plan["commit"])
+        ):
+            raise ValueError("固定模型提交无效")
+        ref = revision(plan.get("revision"))
+        if re.fullmatch("[0-9a-f]{40}", ref) and ref != plan["commit"]:
+            raise ValueError("固定模型提交与指定版本不符")
     files = plan.get("files")
     if not isinstance(files, list) or plan.get("file_count", len(files)) != len(files):
         raise ValueError("计划文件列表或文件数量无效")
@@ -71,6 +82,10 @@ def validate_files(plan: Plan) -> None:
                 or parsed.username is not None
             ):
                 raise ValueError(f"下载地址无效 {path}")
+        if "commit" in plan and parse_qs(
+            urlsplit(entry["url"]).query, keep_blank_values=True
+        ).get("Revision") != [plan["commit"]]:
+            raise ValueError(f"下载地址与固定提交不符 {path}")
     temporary = {path + ".part" for path in paths}
     for path in paths:
         if path in temporary or any(
@@ -178,6 +193,7 @@ def preview_download(plan_path: str, local_dir: str, *, overwrite: bool) -> dict
         "local_dir": root,
         "source": plan.get("source", plan.get("repo_id")),
         "revision": plan.get("revision"),
+        "commit": plan.get("commit"),
         "plan_id": plan.get("plan_id"),
         "summary": {
             **counts,
@@ -199,6 +215,7 @@ def show_plan(path: str) -> None:
         "download",
         str(plan.get("source", plan.get("repo_id", "-"))),
         str(plan.get("revision", "-")),
+        str(plan.get("commit", "")),
         style="bold cyan",
         soft_wrap=True,
     )
