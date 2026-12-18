@@ -2,9 +2,11 @@
 
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import partial
 
 from modelscope_hub.constants import License
 
+from ..console import console, plan_rows
 from ..plans import canonical, digest, patterns, selected
 from .actions import MAX_ACTIONS, MAX_BODY, action_bytes, check_budget, storage
 from .attributes import ATTRIBUTES, MAX_ATTRIBUTES
@@ -563,27 +565,44 @@ def validate_plan(plan: dict) -> dict:
 def show(plan: dict) -> None:
     """Display every decision and all unknowns, without network access."""
     src = plan["source"]
-    print("sync", plan["plan_id"], f"v{plan['schema_version']}")
+    out = console()
+    line = partial(out.print, soft_wrap=True)
+    line("sync", plan["plan_id"], f"v{plan['schema_version']}", style="bold cyan")
     if plan["schema_version"] == SCHEMA_VERSION:
-        print(src["uri"], src["site"], src["revision"] or "default", src["commit"])
-        print("scope", canonical(plan["scope"]).decode())
-        print("HF 建仓许可", plan["license"] or "未识别，需新建仓库时用 --license 指定")
-        print("summary", canonical(plan["summary"]).decode())
-        print(
-            "仅含 HF 源清单。执行 sync 时指定 ms://owner/repo，再确定冲突、跳过与发布批次。"
-        )
-        for f in plan["files"]:
-            print(
-                f["transfer"],
-                f["source"]["storage"],
-                f["source"]["size"],
-                f["path"],
-                f.get("reason", ""),
-                sep="\t",
+        line(src["uri"], src["site"], src["revision"] or "default", src["commit"])
+        line("scope", canonical(plan["scope"]).decode())
+        line("HF 建仓许可", plan["license"] or "未识别，需新建仓库时用 --license 指定")
+        summary = plan["summary"]
+        if out.is_terminal:
+            line(
+                f"共 {summary['files']} 个文件，{summary['logical_bytes']:,} 字节。"
+                f"首轮读取和上传各最多 {summary['read_upper_bytes']:,} 字节。"
+                f"证据不足 {summary['blocked']} 个。"
             )
+            if any(row["transfer"] == "UNKNOWN" for row in plan["files"]):
+                line("UNKNOWN 表示 LFS 对象待协商，REUSE 表示计划内已有相同对象。")
+        else:
+            line("summary", canonical(summary).decode())
+        line(
+            "仅含 HF 源清单。指定 ms://owner/repo 并加 --dry-run，可预演冲突、跳过与发布批次。"
+        )
+        plan_rows(
+            out,
+            ("传输", "HF 存储", "字节", "路径", "原因"),
+            (
+                (
+                    f["transfer"],
+                    f["source"]["storage"],
+                    f["source"]["size"],
+                    f["path"],
+                    f.get("reason", ""),
+                )
+                for f in plan["files"]
+            ),
+        )
         return
     dst = plan["target"]
-    print(
+    line(
         src["uri"],
         src["site"],
         src["revision"] or "default",
@@ -595,32 +614,37 @@ def show(plan: dict) -> None:
         dst["commit"] or "CREATE",
         dst["visibility"],
     )
-    print("scope", canonical(plan["scope"]).decode())
-    print("policy", canonical(plan["policy"]).decode())
-    print("summary", canonical(plan["summary"]).decode())
+    line("scope", canonical(plan["scope"]).decode())
+    line("policy", canonical(plan["policy"]).decode())
+    line("summary", canonical(plan["summary"]).decode())
     if plan["schema_version"] >= 2:
         sizes = [
             f["source"]["size"]
             for f in plan["files"]
             if f["batch"] and f["source"]["storage"] == "git"
         ]
-        print(
+        line(
             f"需读取 HF 普通文件 {len(sizes)} 个，共 {sum(sizes)} 字节。仅 HF LFS 文件可跳过或复用。"
         )
     else:
-        print("旧同步计划沿用已审阅的动作和预算。使用新规则请重新规划。")
+        line("旧同步计划沿用已审阅的动作和预算。使用新规则请重新规划。")
     if plan["summary"]["batches"] > 1:
-        print("分批发布，中间版本可见")
+        line("分批发布，中间版本可见", style="yellow")
     if plan["summary"]["extra"]:
-        print("extra 会保留，严格核验将失败，成功基线不会推进")
-    for f in plan["files"]:
-        print(
-            f["batch"] or "-",
-            f["publish"],
-            f["transfer"],
-            (f["source"] or f["target"])["storage"],
-            (f["source"] or f["target"])["size"],
-            f["path"],
-            f["reason"],
-            sep="\t",
-        )
+        line("extra 会保留，严格核验将失败，成功基线不会推进", style="yellow")
+    plan_rows(
+        out,
+        ("批次", "动作", "传输", "存储", "字节", "路径", "原因"),
+        (
+            (
+                f["batch"] or "-",
+                f["publish"],
+                f["transfer"],
+                (f["source"] or f["target"])["storage"],
+                (f["source"] or f["target"])["size"],
+                f["path"],
+                f["reason"],
+            )
+            for f in plan["files"]
+        ),
+    )

@@ -1,6 +1,8 @@
 """Human-readable CLI output. Keep redirected reports machine-readable."""
 
 import json
+import sys
+from collections.abc import Iterable
 
 from rich import box
 from rich.console import Console
@@ -10,7 +12,40 @@ from rich.text import Text
 
 def console(*, stderr: bool = False) -> Console:
     """Treat repository names, paths, and command arguments as literal text."""
-    return Console(stderr=stderr, highlight=False, markup=False, emoji=False)
+    stream = sys.stderr if stderr else sys.stdout
+    return Console(
+        file=stream,
+        # FORCE_COLOR must not change a redirected report from JSON to a table.
+        force_terminal=None if stream.isatty() else False,
+        highlight=False,
+        markup=False,
+        emoji=False,
+    )
+
+
+def plan_rows(
+    out: Console, columns: tuple[str, ...], rows: Iterable[tuple[object, ...]]
+) -> None:
+    """Show full paths in a terminal, and keep the existing tab-separated rows on pipes."""
+    if not out.is_terminal:
+        for row in rows:
+            print(*row, sep="\t", file=out.file)
+        return
+    if out.width < 12 * len(columns) + 8:
+        out.print("  ".join(columns), style="bold cyan")
+        for row in rows:
+            out.print("  ".join(str(x) for x in row if x != ""))
+        return
+    table = Table(
+        box=box.SIMPLE, padding=(0, 1), pad_edge=False, header_style="bold cyan"
+    )
+    for column in columns:
+        table.add_column(
+            column, overflow="fold", justify="right" if column == "字节" else "left"
+        )
+    for row in rows:
+        table.add_row(*(Text(str(value)) for value in row))
+    out.print(table)
 
 
 def _size(size: int) -> str:
@@ -80,7 +115,10 @@ def show_preview(result: dict, *, verbose: bool) -> None:
         f"读取上限 {_size(summary['read_upper_bytes'])}（不含重试）"
     )
     if result["transfer_budget"] is not None:
-        out.print("读取预算", _size(result["transfer_budget"]), "（含重试）")
+        out.print(
+            f"预算 {result['transfer_budget']:,} 字节（含重试），"
+            f"首轮需 {summary['required_read_bytes']:,} 至 {summary['read_upper_bytes']:,} 字节。"
+        )
     files = result["files"]
     if not verbose and len(files) > 12:
         files = [

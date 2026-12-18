@@ -240,11 +240,14 @@ def test_rich_preview_shows_literal_paths_and_expands_on_request(
     out = Console(
         file=buf,
         width=width,
+        height=25,
+        legacy_windows=False,
         force_terminal=True,
         color_system=None,
         highlight=False,
         markup=False,
     )
+    assert out.width == width
     monkeypatch.setattr(console, "console", lambda: out)
     console.show_preview(report, verbose=False)
     content = buf.getvalue()

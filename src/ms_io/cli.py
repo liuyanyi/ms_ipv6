@@ -321,6 +321,11 @@ def _run_sync(
         )
         if args.abort:
             print(json.dumps(executor.abort(expected_run_id=args.run_id)))
+            out = console(stderr=True)
+            if out.is_terminal:
+                out.print(
+                    "已终止同步并移除锁。已提交文件和原成功基线均保留。", style="yellow"
+                )
             return None
         return executor.run(resume=args.resume, expected_run_id=args.run_id)
     except (ValueError, OSError, KeyboardInterrupt) as error:

@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from loguru import logger
 
+from ..console import console, plan_rows
 from ..plans import digest, read_plan
 from .schema import Plan
 
@@ -100,13 +101,20 @@ def show_plan(path: str) -> None:
     plan = load_plan(path)
     files = plan["files"]
     sizes = [item["size"] for item in files if item.get("size") is not None]
-    print(
+    out = console()
+    out.print(
         "download",
-        plan.get("source", plan.get("repo_id", "-")),
-        plan.get("revision", "-"),
+        str(plan.get("source", plan.get("repo_id", "-"))),
+        str(plan.get("revision", "-")),
+        style="bold cyan",
+        soft_wrap=True,
     )
-    print(
-        f"{len(files)} files, {sum(sizes)} known bytes, {len(files) - len(sizes)} unknown"
+    out.print(
+        f"{len(files)} files, {sum(sizes)} known bytes, {len(files) - len(sizes)} unknown",
+        soft_wrap=True,
     )
-    for item in files:
-        print(item.get("size", "?"), item["path"], sep="\t")
+    plan_rows(
+        out,
+        ("字节", "下载路径"),
+        ((item.get("size", "?"), item["path"]) for item in files),
+    )
