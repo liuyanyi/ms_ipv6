@@ -1,11 +1,9 @@
 """Create-only Smart HTTP branch initialization, from CLI through reconciliation."""
 
-import base64
 import io
 import json
 from argparse import Namespace
 
-import httpx
 import pytest
 from rich.console import Console
 
@@ -13,129 +11,12 @@ from ms_io.console import show_preview
 from ms_io.guidance import NextSteps
 from ms_io.sync.attributes import ATTRIBUTES
 from ms_io.sync.execute import Executor
-from ms_io.sync.git_refs import EMPTY_COMMIT, _create_request
+from ms_io.sync.git_refs import EMPTY_COMMIT
 from ms_io.sync.model import LOCK, STATE
 from ms_io.sync.preview import preview
 from ms_io.sync.snapshot import TargetOptions, plan_from_hf
 
-from .hub import SOURCE, SOURCE_SHA, TARGET, sha
-
-
-def packet(line):
-    return f"{len(line) + 4:04x}".encode() + line
-
-
-class GitPeer:
-    """The normal REST peer still handles model metadata and file commits."""
-
-    def __init__(self, hub):
-        self.hub = hub
-        self.name = "gpu/测试"
-        self.capabilities = b"report-status report-status-v2 object-format=sha1"
-        self.error = None
-        self.pushes = 0
-        self.reads = 0
-        self.listing = {"Files": None, "LatestCommitter": {"ShortId": EMPTY_COMMIT[:8]}}
-        self.aborted = {}
-
-    def __call__(self, req):
-        if req.url.path.endswith("/commit/" + self.name):
-            msg = json.loads(req.content)["commit_message"]
-            if msg.startswith("ms-io abort ") and set(self.hub.files(self.name)) == {
-                LOCK
-            }:
-                parent = self.hub.branches[self.name]
-                tip = f"{len(self.hub.history) + 1:040x}"
-                self.aborted[tip] = {
-                    "Files": None,
-                    "LatestCommitter": {
-                        "ShortId": tip[:8],
-                        "ParentIds": [parent],
-                        "Message": msg,
-                    },
-                }
-        if req.url.path.endswith("/repo/files") and (
-            req.url.params["Revision"] == EMPTY_COMMIT
-            or req.url.params["Revision"] in self.aborted
-        ):
-            assert not req.url.params.get("Root")
-            return httpx.Response(
-                200,
-                json={
-                    "Data": self.aborted.get(req.url.params["Revision"], self.listing)
-                },
-            )
-        if ".git/" not in req.url.path:
-            return None
-        assert req.url.host == "ms.test" and "cookie" not in req.headers
-        assert (
-            req.headers["Authorization"]
-            == "Basic " + base64.b64encode(b"oauth2:ms-secret").decode()
-        )
-        if req.method == "GET":
-            assert req.url.path == "/test/copy.git/info/refs"
-            service = req.url.params["service"]
-            assert service in ("git-upload-pack", "git-receive-pack")
-            push = service == "git-receive-pack"
-            if not push:
-                self.reads += 1
-            if (self.error == "late-ref" and push) or (
-                self.error == "early-ref" and self.reads == 2
-            ):
-                self.hub.branches[self.name] = self.hub.head
-            adv = packet(f"# service={service}\n".encode()) + b"0000"
-            refs = [(f"refs/heads/{k}", v) for k, v in self.hub.branches.items()]
-            refs.append(("refs/tags/release", next(iter(self.hub.branches.values()))))
-            for index, (ref, oid) in enumerate(refs):
-                raw = f"{oid} {ref}".encode()
-                if index == 0:
-                    raw += b"\0" + self.capabilities
-                adv += packet(raw + b"\n")
-            mime = f"application/x-{service}-advertisement"
-            assert req.headers["Accept"] == mime
-            return httpx.Response(
-                200, headers={"content-type": mime}, content=adv + b"0000"
-            )
-        assert (
-            req.method == "POST" and req.url.path == "/test/copy.git/git-receive-pack"
-        )
-        assert req.headers["Content-Type"] == "application/x-git-receive-pack-request"
-        assert self.name not in self.hub.branches
-        assert req.content == _create_request(self.name)
-        self.pushes += 1
-        assert self.pushes == 1
-        if self.error == "redirect":
-            return httpx.Response(
-                307, headers={"Location": "https://redirect.test/upload"}
-            )
-        self.hub.history[EMPTY_COMMIT] = {}
-        if self.error not in ("rejected", "no-ref"):
-            self.hub.branches[self.name] = (
-                self.hub.head if self.error == "wrong-tip" else EMPTY_COMMIT
-            )
-        if self.error == "visibility":
-            self.hub.visibility = 5
-        if self.error == "lost":
-            raise httpx.ReadTimeout("secret")
-        mime = "application/x-git-receive-pack-result"
-        ok = packet(b"unpack ok\n") + packet(
-            b"ok refs/heads/" + self.name.encode() + b"\n"
-        )
-        reply = {
-            "rejected": packet(b"unpack ok\n")
-            + packet(b"ng refs/heads/test secret\n")
-            + b"0000",
-            "truncated": ok,
-            "extra": ok + b"0000" + b"0000",
-            "wrong-ref": ok.replace(self.name.encode(), b"X" * len(self.name.encode()))
-            + b"0000",
-            "oversized": b"x" * 65537,
-        }.get(self.error, ok + b"0000")
-        return httpx.Response(
-            200,
-            headers={"Content-Type": "text/html" if self.error == "html" else mime},
-            content=reply,
-        )
+from .hub import SOURCE, SOURCE_SHA, TARGET, GitPeer, sha
 
 
 @pytest.fixture
