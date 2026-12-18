@@ -61,10 +61,13 @@ def identity_check(value: dict) -> None:
     hex_id(value["sha256"])
 
 
-def _valid_license(value: object) -> bool:
-    return isinstance(value, str) and bool(
-        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", value)
-    )
+def creation_license(value: object) -> str:
+    """Validate a license before any authorized private repository creation."""
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", value
+    ):
+        raise ValueError("建仓许可无效，请核对源仓库后用 --license 指定")
+    return value
 
 
 def policy_check(policy: dict) -> None:
@@ -77,10 +80,10 @@ def policy_check(policy: dict) -> None:
         or policy["publication"] not in ("single", "batched")
     ):
         raise ValueError("不支持的同步策略")
-    if "license" in policy and (
-        not policy["create_private"] or not _valid_license(policy["license"])
-    ):
-        raise ValueError("建仓许可无效，--license 需与 --create-private 一起使用")
+    if "license" in policy:
+        if not policy["create_private"]:
+            raise ValueError("建仓许可无效，--license 需与 --create-private 一起使用")
+        creation_license(policy["license"])
     paths = policy["overwrite"]
     if (
         not isinstance(paths, list)

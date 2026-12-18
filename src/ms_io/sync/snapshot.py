@@ -3,10 +3,11 @@
 from dataclasses import dataclass, replace
 
 from ..plans import selected
-from .attributes import ATTRIBUTES
+from .attributes import ATTRIBUTES, is_initial_template, permits_rules
+from .git_refs import EMPTY_COMMIT
 from .hf import HuggingFace
 from .model import LOCK, STATE, TOOLS, File, Head, Tree, hex_id, revision
-from .ms import ModelScope
+from .ms import EmptyAfterAbort, ModelScope, NewBranch
 from .plan import (
     CREATION_LICENSES,
     SCHEMA_VERSION,
@@ -15,7 +16,14 @@ from .plan import (
     make_source_plan,
     outside_hash,
 )
-from .state import Control, git_digest_paths, read_control, source_file, user_files
+from .state import (
+    Control,
+    creation_license,
+    git_digest_paths,
+    read_control,
+    source_file,
+    user_files,
+)
 
 
 @dataclass
@@ -25,6 +33,24 @@ class Snapshot:
     head: Head
     tree: Tree
     control: Control
+    new_branch: NewBranch | None = None
+
+    @property
+    def missing_repo(self) -> bool:
+        return self.new_branch.new_repo if self.new_branch else self.head.commit is None
+
+    @property
+    def observed_commit(self) -> str | None:
+        """Never expose the proposed empty root as an observed remote commit."""
+        return None if self.new_branch else self.head.commit
+
+    def unchanged(self, ms: ModelScope) -> bool:
+        if self.new_branch:
+            return (
+                ms.branch_start(self.head.branch, allow_missing=self.missing_repo)
+                == self.new_branch
+            )
+        return ms.head(self.head.branch, allow_missing=self.missing_repo) == self.head
 
     @property
     def commit(self) -> str:
@@ -123,7 +149,9 @@ class Snapshot:
         if actual == expected or actual == validated:
             return None
         start = plan["target"]["commit"]
-        original = user_files(ms.tree(start)) if start else {}
+        original = (
+            user_files(_branch_tree(ms, self.head.branch, start)) if start else {}
+        )
         if outside_hash(original, scope) != expected:
             raise ValueError("无法确认同步范围外的起始状态")
         current = user_files(tree)
@@ -132,7 +160,7 @@ class Snapshot:
             for p in original.keys() | current.keys()
             if not selected(p, scope) and original.get(p) != current.get(p)
         }
-        if changed == {ATTRIBUTES} and plan["policy"].get("allow_lfs_attributes"):
+        if changed == {ATTRIBUTES} and permits_rules(plan, original.get(ATTRIBUTES)):
             paths = {
                 row["path"]
                 for row in plan["files"]
@@ -140,8 +168,12 @@ class Snapshot:
                 and row["batch"] <= completed
                 and row["storage"] == "lfs"
             }
-            if paths and original.get(ATTRIBUTES) and current.get(ATTRIBUTES):
-                return original[ATTRIBUTES], current[ATTRIBUTES], paths
+            if paths and current.get(ATTRIBUTES):
+                if ATTRIBUTES not in original and is_initial_template(
+                    current[ATTRIBUTES]
+                ):
+                    return None
+                return original.get(ATTRIBUTES), current[ATTRIBUTES], paths
         raise ValueError("范围外目标文件发生变化 " + ", ".join(sorted(changed)))
 
 
@@ -166,15 +198,44 @@ def observe(
     *,
     allow_missing: bool = False,
     require_private: bool = False,
+    allow_new_branch: bool = False,
 ) -> Snapshot:
     """List files and state at the same pinned target commit."""
-    head = ms.head(branch, allow_missing=allow_missing)
+    head = (
+        ms.branch_start(branch, allow_missing=allow_missing)
+        if branch is not None and allow_new_branch
+        else ms.head(branch, allow_missing=allow_missing)
+    )
     if require_private and head.visibility != "private":
         raise ValueError(
             f"--create-private 仅允许私有目标。{ms.uri} 已存在且可见性为 "
             f"{head.visibility}，已停止。请核对仓库地址和可见性"
         )
+    if isinstance(head, NewBranch):
+        return Snapshot(head.initial_head, {}, Control(), new_branch=head)
     return snapshot_at(ms, head)
+
+
+def _branch_tree(ms: ModelScope, branch: str, commit: str) -> Tree:
+    """An abort can leave no files. Verify its sole parent without recursing."""
+    try:
+        return ms.tree(commit)
+    except EmptyAfterAbort as error:
+        parent = ms.tree(error.parent)
+        if set(parent) != {LOCK} or parent[LOCK].last_change != error.parent:
+            raise
+        lock = read_control(ms, parent, error.parent, branch).lock
+        if not lock or lock["completed"] or lock.get("git_sha256"):
+            raise
+        target = lock.get("binding", {}).get("target", {})
+        if (
+            lock["plan_id"] != error.plan_id
+            or target.get("uri") != ms.uri
+            or target.get("site") != ms.site
+            or target.get("branch") != branch
+        ):
+            raise
+        return {}
 
 
 def snapshot_at(
@@ -183,7 +244,7 @@ def snapshot_at(
     """Read one already resolved immutable head without re-resolving the branch."""
     if head.commit is None:
         return Snapshot(head, {}, Control())
-    tree = ms.tree(head.commit)
+    tree = _branch_tree(ms, head.branch, head.commit)
     return Snapshot(head, tree, read_control(ms, tree, head.commit, head.branch, known))
 
 
@@ -224,19 +285,45 @@ class TargetOptions:
         if self.license_id is not None and not self.create_private:
             raise ValueError("--license 需与 --create-private 一起使用")
 
+    def license_for(self, plan: dict) -> str:
+        return creation_license(
+            self.license_id if self.license_id is not None else plan["license"]
+        )
+
 
 def bind_snapshot(
-    ms: ModelScope, plan: dict, start: Snapshot, options: TargetOptions
+    ms: ModelScope,
+    plan: dict,
+    start: Snapshot,
+    options: TargetOptions,
+    *,
+    initialize_rules: bool = True,
 ) -> dict:
     """Use the same three-way comparison on first start and cross-machine recovery."""
     if start.control.lock:
         raise ValueError("目标起点已存在锁，不能开始同步")
     source = plan["source"]
-    missing = start.head.commit is None
-    if missing and not options.create_private:
+    if start.missing_repo and not options.create_private:
         raise TargetMissing("目标仓库不存在，需要新建私有仓库时请使用 --create-private")
-    license_id = (
-        options.license_id if options.license_id is not None else plan["license"]
+    license_id = options.license_for(plan) if start.missing_repo else None
+    # A new custom branch binds to the empty Git commit after creation. Only
+    # the default-branch workflow must handle provider initialization files.
+    missing = start.head.commit is None
+    baseline = start.control.baseline(source["uri"], source["site"])
+    # A fresh start after aborting a zero-file run, or a same-source update
+    # after publishing only Git files, can still be the branch's first LFS use.
+    initial_rules = (
+        initialize_rules
+        and ms.supports_branch_creation
+        and not missing
+        and start.head.commit != EMPTY_COMMIT
+        and (
+            not start.tree
+            or (bool(baseline) and start.tree[STATE].last_change == start.commit)
+        )
+        and ATTRIBUTES not in start.tree
+        and not selected(ATTRIBUTES, plan["scope"])
+        and any(row["storage"] == "lfs" for row in plan["files"])
     )
     return make_plan(
         source_uri=source["uri"],
@@ -248,7 +335,7 @@ def bind_snapshot(
         target_site=ms.site,
         head=start.head,
         target=start.tree,
-        baseline=start.control.baseline(source["uri"], source["site"]),
+        baseline=baseline,
         prior_state=start.control.fingerprint(),
         allow=plan["scope"]["allow"],
         ignore=plan["scope"]["ignore"],
@@ -256,6 +343,7 @@ def bind_snapshot(
         create_private=missing,
         license_id=license_id if missing else None,
         allow_batches=options.allow_batches,
+        allow_lfs_attributes=True if initial_rules else None,
         source_plan_id=plan["plan_id"],
     )
 
@@ -290,6 +378,8 @@ def _restore(ms: ModelScope, plan: dict, snap: Snapshot) -> dict | None:
             license_id=policy.get("license"),
             allow_batches=policy["publication"] == "batched",
         ),
+        # Never silently expand a previously recorded policy on recovery.
+        initialize_rules=policy.get("allow_lfs_attributes", False),
     )
     if restored["binding"] != binding:
         raise ValueError("无法复现原同步的目标起点、策略或文件动作")
@@ -321,7 +411,11 @@ def bind_target(
             raise ValueError("目标可见性与计划不同")
         return plan, snap
     snap = observe(
-        ms, options.branch, allow_missing=True, require_private=options.create_private
+        ms,
+        options.branch,
+        allow_missing=True,
+        require_private=options.create_private,
+        allow_new_branch=not recovery,
     )
     if snap.control.lock:
         if not recovery:
@@ -462,7 +556,7 @@ def inspect_target(ms: ModelScope, plan: dict, *, branch: str | None = None) -> 
     if plan["schema_version"] == SCHEMA_VERSION:
         if branch is not None:
             revision(branch)
-        snap = observe(ms, branch, allow_missing=True)
+        snap = observe(ms, branch, allow_missing=True, allow_new_branch=True)
         if snap.control.lock:
             plan = _restore(ms, plan, snap) or plan
         elif (
@@ -500,7 +594,7 @@ def inspect_target(ms: ModelScope, plan: dict, *, branch: str | None = None) -> 
     elif target is None or snap.head.commit == target["commit"]:
         committed_batches = 0
     report = compare(plan, snap.tree, hashes)
-    if ms.head(snap.head.branch, allow_missing=snap.head.commit is None) != snap.head:
+    if not snap.unchanged(ms):
         raise ValueError("核验期间目标分支已移动")
     return {
         **report,
@@ -509,9 +603,10 @@ def inspect_target(ms: ModelScope, plan: dict, *, branch: str | None = None) -> 
             "uri": ms.uri,
             "site": ms.site,
             "branch": snap.head.branch,
-            "visibility": snap.head.visibility if snap.head.commit else None,
+            "visibility": None if snap.missing_repo else snap.head.visibility,
         },
-        "commit": snap.head.commit,
+        "commit": snap.observed_commit,
+        "branch_exists": snap.observed_commit is not None,
         "tools": sorted(TOOLS.intersection(snap.tree)),
         "lock": (
             {

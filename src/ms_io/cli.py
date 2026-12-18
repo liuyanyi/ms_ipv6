@@ -198,7 +198,12 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
         parser.add_argument(
             "--target-revision",
             action=_TargetBranch,
-            help="已有的 MS 目标分支。省略时使用 MS 默认分支，独立于源版本",
+            help="MS 目标分支，省略时用 MS 默认分支。"
+            + (
+                "中国站正式启动时自动创建显式指定的缺失分支。"
+                if parser is command
+                else "查询不会创建分支。"
+            ),
         )
 
     command.add_argument(
@@ -388,13 +393,17 @@ def _run_sync(
     except (ValueError, OSError, KeyboardInterrupt) as error:
         # A small batch may read HF before its first remote write.
         transfer = getattr(executor, "transfer", None)
+        branch_created = executor is not None and executor.branch_created
         if transfer is not None and (
-            transfer.metrics.commit_count or transfer.metrics.transfer_reserved_bytes
+            branch_created
+            or transfer.metrics.commit_count
+            or transfer.metrics.transfer_reserved_bytes
         ):
             partial = {
                 "plan_id": plan["plan_id"],
                 "incomplete": True,
                 "completed": False,
+                "branch_created": branch_created,
                 **transfer.metrics.report(),
             }
             print(json.dumps(partial), file=sys.stderr)

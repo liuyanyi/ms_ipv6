@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from ms_io.sync.attributes import ATTRIBUTES
+from ms_io.sync.attributes import ATTRIBUTES, check_append, is_initial_template
 from ms_io.sync.execute import Executor
-from ms_io.sync.model import LOCK, STATE
+from ms_io.sync.model import LOCK, STATE, File
 from ms_io.sync.plan import validate_plan
 from ms_io.sync.preview import preview
 from ms_io.sync.snapshot import TargetOptions, plan_from_hf, plan_from_sites
@@ -15,6 +15,22 @@ from .hub import SOURCE_SHA
 
 ORIGINAL = b"*.bin filter=lfs diff=lfs merge=lfs -text"
 RULE = b'\n"/vocab.json" filter=lfs diff=lfs merge=lfs -text'
+
+
+def test_initial_rules_match_observed_provider_digest_without_raw_read(peer):
+    hub, client = peer
+    _, ms = hub.connect(client)
+    template = File(
+        2835,
+        "65d2ec85b10990104f16b6ee6a67d96e3f3727237964007a9a501dd5ac559e14",
+        "git",
+        "ms",
+    )
+    assert is_initial_template(template)
+    check_append(ms, hub.head, None, hub.head, template, {"a.safetensors"})
+    with pytest.raises(ValueError, match="gitattributes"):
+        check_append(ms, hub.head, None, hub.head, template, set())
+    assert not hub.requests
 
 
 def attributes_peer(peer, monkeypatch, new=ORIGINAL + RULE, *, unrelated=False):

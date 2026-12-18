@@ -107,6 +107,15 @@ class NextSteps:
     def report(self, report: dict) -> None:
         """A completed status check is the source of truth for takeover advice."""
         if self.out.is_terminal:
+            if report.get("branch_created"):
+                self.out.print("已新建独立 MS 分支", self.branch, style="green")
+            elif report.get("branch_exists") is False:
+                if report["target"]["visibility"] is None:
+                    self.out.print("目标仓库不存在，查询未建仓。", style="yellow")
+                else:
+                    self.out.print(
+                        "目标分支不存在，查询未创建分支。", self.branch, style="yellow"
+                    )
             self.out.print(
                 f"匹配 {report['matched']}   缺失 {len(report['missing'])}   "
                 f"不一致 {len(report['mismatch'])}   目标独有 {len(report['extra'])}   "
@@ -180,6 +189,8 @@ class NextSteps:
         snap = getattr(executor, "current", None)
         if snap is not None:
             self.branch = snap.head.branch
+        if executor is not None and executor.branch_created:
+            self.out.print("已保留本次新建的 MS 分支", self.branch, style="yellow")
         if (
             snap is None
             and not isinstance(error, (TargetLocked, KeyboardInterrupt))

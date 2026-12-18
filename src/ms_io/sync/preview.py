@@ -64,7 +64,7 @@ def preview(
             )
     elif snap.head.commit != bound["target"]["commit"]:
         raise ValueError("目标起始提交与计划不同，请重新规划")
-    if ms.head(snap.head.branch, allow_missing=snap.head.commit is None) != snap.head:
+    if not snap.unchanged(ms):
         raise ValueError("预演期间目标分支或可见性已变化，请重新预演")
 
     files = [_file(row, replay, completed) for row in bound["files"]]
@@ -79,7 +79,7 @@ def preview(
         and "target" not in plan
         and not options.allow_batches
     )
-    creating = snap.head.commit is None
+    creating = snap.missing_repo
     state = snap.control.state
     issues = []
     warnings = []
@@ -96,7 +96,9 @@ def preview(
             f"HF 版本 {ref} 将写入 MS 默认分支 {snap.head.branch}。"
             "如需其他目标分支，请指定 --target-revision。"
         )
-    if creating:
+    if snap.new_branch:
+        warnings.append("将创建独立空分支，不继承默认分支的文件、锁或成功记录。")
+    elif creating:
         warnings.append("按空私有仓预估。建仓后如有范围内的初始化文件，同步会先停止。")
     if replay:
         warnings.append("本计划已成功，执行时只复核。要刷新源版本，请重新生成计划。")
@@ -140,7 +142,7 @@ def preview(
             "site": ms.site,
             "branch": snap.head.branch,
             "visibility": snap.head.visibility,
-            "commit": snap.head.commit,
+            "commit": snap.observed_commit,
         },
         "baseline": (
             {"plan_id": state["plan_id"], "source_commit": state["source_commit"]}
@@ -153,7 +155,14 @@ def preview(
         "lock": {"run_id": lock["run_id"], "matches_plan": True} if lock else None,
         "committed_batches": bound["summary"]["batches"] if replay else completed,
         "create_private": creating,
-        "license": bound["policy"].get("license") if creating else None,
+        "create_branch": snap.new_branch is not None,
+        "license": (
+            options.license_for(plan)
+            if snap.new_branch
+            else bound["policy"].get("license")
+        )
+        if creating
+        else None,
         "needs_allow_batches": needs_consent,
         "transfer_budget": transfer_budget,
         "budget_status": budget_status,

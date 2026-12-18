@@ -2,10 +2,11 @@
 
 import secrets
 import time
+from dataclasses import replace
 
 from ..plans import canonical, selected
 from .actions import check_budget, inline
-from .attributes import ATTRIBUTES, check_append
+from .attributes import ATTRIBUTES, check_append, permits_rules
 from .hf import HuggingFace
 from .http import CHUNK, RemoteError
 from .model import LOCK, STATE, TOOLS, Head
@@ -64,6 +65,7 @@ class Executor:
         self.ms = ms
         self.current: Snapshot
         self.write_pending = False
+        self.branch_created = False
         self.workers = workers
         self.transfer_budget = transfer_budget
 
@@ -72,6 +74,7 @@ class Executor:
         if not self.ms.headers:
             raise ValueError("同步写入需要 MODELSCOPE_API_TOKEN")
         self.write_pending = False
+        self.branch_created = False
         if recovery and self.options != TargetOptions(branch=self.options.branch):
             raise ValueError("恢复或终止时不能改动原同步策略")
         self.plan, self.current = bind_target(
@@ -230,7 +233,7 @@ class Executor:
             )
             if (
                 unexpected == [ATTRIBUTES]
-                and self.plan["policy"].get("allow_lfs_attributes")
+                and permits_rules(self.plan, self.current.tree.get(ATTRIBUTES))
                 and ATTRIBUTES in snap.tree
                 and snap.tree[ATTRIBUTES].last_change == snap.commit
             ):
@@ -315,6 +318,31 @@ class Executor:
             )
         )
 
+    def _create_branch(self) -> None:
+        """Create only an explicitly requested absent branch, never inherit a tree."""
+        requested = self.current.new_branch
+        if (
+            not requested
+            or self.options.branch != requested.name
+            or not self.current.unchanged(self.ms)
+        ):
+            raise ValueError("创建前目标分支或仓库状态已变化，请重新预演")
+        self.write_pending = True
+        if requested.new_repo:
+            if not self.options.create_private:
+                raise ValueError("新建私有仓库需要 --create-private")
+            self.ms.create_private(self.options.license_for(self.original))
+            if self.ms.branch_start(self.branch) != replace(requested, new_repo=False):
+                raise ValueError("新仓可见性或目标分支状态不符，未创建分支")
+        self.ms.create_branch(self.branch)
+        if self.ms.head(self.branch) != requested.initial_head:
+            raise ValueError("新分支头或可见性与预期不同，未开始同步")
+        self.current = snapshot_at(self.ms, requested.initial_head)
+        if self.current.tree:
+            raise ValueError("新分支起点不为空，未开始同步")
+        self.branch_created = True
+        self.write_pending = False
+
     def _create_private(self) -> None:
         """Recheck absence. Never overwrite provider initialization on creation."""
         if (
@@ -354,6 +382,8 @@ class Executor:
                 raise TargetLocked(self.branch)
             self.completed = lock["completed"]
             self.transfer.git_sha256.update(lock.get("git_sha256", {}))
+        elif snap.new_branch:
+            self._create_branch()
         elif snap.head.commit is None:
             self._create_private()
         else:
@@ -464,6 +494,7 @@ class Executor:
             "content_commit": content_commit,
             "commit": self.current.commit,
             "baseline_recorded": self.current.control.lock is None,
+            "branch_created": self.branch_created,
             "completed": report["verified"] and self.current.control.lock is None,
             "lock": self.current.control.lock,
             "committed_batches": self.completed,

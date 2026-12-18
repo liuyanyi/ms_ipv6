@@ -155,7 +155,9 @@ def show_preview(result: dict, *, verbose: bool) -> None:
     out.print("MS", target["uri"], target["branch"], target["visibility"])
     if result["create_private"]:
         out.print("待建私有仓 · 许可", result["license"])
-    else:
+    if result["create_branch"]:
+        out.print("待新建 MS 分支", target["branch"], style="bold yellow")
+    elif not result["create_private"]:
         out.print("目标提交", target["commit"])
     out.print("同源基线", baseline["source_commit"] if baseline else "无")
     if result["resume"]:
