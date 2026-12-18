@@ -1,8 +1,9 @@
-"""Pure three-way diff and deterministic, independently replayable sync plans."""
+"""Offline HF source plans and three-way decisions for a pinned MS target."""
 
-import re
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
+
+from modelscope_hub.constants import License
 
 from ..plans import canonical, digest, patterns, selected
 from .actions import MAX_ACTIONS, MAX_BODY, action_bytes, check_budget, storage
@@ -18,18 +19,29 @@ from .model import (
     revision,
     validate_paths,
 )
-from .state import final_actions, identity_check, scope_check, user_files
+from .state import final_actions, identity_check, policy_check, scope_check, user_files
 
 # Fixed part of the lock and commit message. Git digests are budgeted separately.
 ENVELOPE = 2048
-SCHEMA_VERSION = 2
+# V1/V2 files already contain both sides. V3 binds its target in memory only.
+BOUND_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+# Never choose an SDK default or translate a custom license into "Other".
+CREATION_LICENSES = {
+    item.value.lower(): item.value for item in License if item != License.OTHER
+}
 
 
 def plan_id(plan: dict) -> str:
     """Hash every behavioral field in canonical path order."""
-    fields = {
-        k: v for k, v in plan.items() if k not in ("summary", "plan_id", "created_at")
-    }
+    excluded = {"summary", "plan_id"}
+    # A fresh HF plan requests a new sync even when the source has not moved.
+    # A copy of the original file must still address the same remote checkpoint.
+    if plan.get("schema_version") != SCHEMA_VERSION:
+        excluded.add("created_at")
+    fields = {k: v for k, v in plan.items() if k not in excluded}
     fields["files"] = sorted(fields["files"], key=lambda f: f["path"])
     return digest(fields)
 
@@ -73,6 +85,128 @@ def _file(data: dict, side: str, schema_version: int) -> File:
     return f
 
 
+def _check_source(source: dict) -> None:
+    repo_id(source["uri"], "hf")
+    if source.keys() != {"uri", "site", "repo_type", "revision", "commit"}:
+        raise ValueError("计划仓库字段不完整")
+    if source["repo_type"] != "model" or endpoint(source["site"]) != source["site"]:
+        raise ValueError("计划仅支持明确站点上的模型仓库")
+    if source["revision"] is not None:
+        revision(source["revision"])
+        if (
+            len(source["revision"]) == 40
+            and all(c in "0123456789abcdef" for c in source["revision"])
+            and source["commit"] != source["revision"]
+        ):
+            raise ValueError("指定源提交与固定版本不一致")
+    hex_id(source["commit"], 40)
+
+
+def _scope(allow: list[str] | None, ignore: list[str] | None) -> dict:
+    return {
+        "allow": sorted(set(patterns(allow))),
+        "ignore": sorted(set(patterns(ignore))),
+    }
+
+
+def _source_plan(
+    source: dict, scope: dict, rows: list[dict], created_at: str, license_id: str | None
+) -> dict:
+    """Describe source evidence and upper bounds without assuming an empty MS repo."""
+    _check_source(source)
+    scope_check(scope)
+    if datetime.fromisoformat(created_at).tzinfo is None:
+        raise ValueError("计划时间缺少时区")
+    if license_id is not None and license_id not in CREATION_LICENSES.values():
+        raise ValueError("源仓库许可无效")
+    paths = {r["path"] for r in rows}
+    if not paths:
+        raise ValueError("同步范围不包含源文件")
+    if len(paths) != len(rows):
+        raise ValueError("计划路径重复")
+    validate_paths(paths)
+    files = []
+    objects: dict[str, int] = {}
+    for row in sorted(rows, key=lambda r: r["path"]):
+        path = row["path"]
+        if path.split("/")[0] == ".sync" or not selected(path, scope):
+            raise ValueError("计划文件越界")
+        src = _file(row["source"], "source", SCHEMA_VERSION)
+        mode = storage(path, src.size)
+        decision, reason = _decision(src, None, None, False, git=src.storage == "git")
+        if decision == "BLOCKED":
+            transfer = "BLOCKED"
+        elif mode == "git":
+            transfer = "INLINE"
+        elif src.storage == "git":
+            transfer = "TRANSFER"
+        else:
+            sha = hex_id(src.sha256)
+            transfer = "REUSE" if sha in objects else "UNKNOWN"
+            if objects.setdefault(sha, src.size) != src.size:
+                raise ValueError("相同对象的大小不一致")
+        files.append(
+            {
+                "path": path,
+                "source": src.json(),
+                "storage": mode,
+                "transfer": transfer,
+                **({"reason": reason} if transfer == "BLOCKED" else {}),
+            }
+        )
+    upper = sum(f["source"]["size"] for f in files if f["transfer"] != "REUSE")
+    plan = {
+        "kind": "sync",
+        "schema_version": SCHEMA_VERSION,
+        "created_at": created_at,
+        "source": source,
+        "scope": scope,
+        "license": license_id,
+        "files": files,
+        "summary": {
+            "files": len(files),
+            "logical_bytes": sum(f["source"]["size"] for f in files),
+            "read_upper_bytes": upper,
+            "upload_upper_bytes": upper,
+            "blocked": sum(f["transfer"] == "BLOCKED" for f in files),
+        },
+    }
+    plan["plan_id"] = plan_id(plan)
+    return plan
+
+
+def make_source_plan(
+    *,
+    source_uri: str,
+    source_site: str,
+    ref: str | None,
+    commit: str,
+    source: Tree,
+    license_id: str | None = None,
+    allow: list[str] | None = None,
+    ignore: list[str] | None = None,
+) -> dict:
+    """Freeze a filtered HF listing for one or more future destinations."""
+    scope = _scope(allow, ignore)
+    return _source_plan(
+        {
+            "uri": source_uri,
+            "site": source_site,
+            "repo_type": "model",
+            "revision": ref,
+            "commit": commit,
+        },
+        scope,
+        [
+            {"path": p, "source": f.json()}
+            for p, f in user_files(source, source=True).items()
+            if selected(p, scope)
+        ],
+        datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        license_id,
+    )
+
+
 def _build(
     source: dict,
     target: dict,
@@ -81,18 +215,13 @@ def _build(
     rows: list[dict],
     created_at: str,
     schema_version: int,
+    source_plan_id: str | None = None,
 ) -> dict:
-    if type(schema_version) is not int or schema_version not in (1, SCHEMA_VERSION):
+    if type(schema_version) is not int or schema_version not in (1, BOUND_VERSION):
         raise ValueError("不支持的同步计划版本")
-    repo_id(source["uri"], "hf")
+    _check_source(source)
     repo_id(target["uri"], "ms")
-    if source.keys() != {
-        "uri",
-        "site",
-        "repo_type",
-        "revision",
-        "commit",
-    } or target.keys() != {
+    if target.keys() != {
         "uri",
         "site",
         "repo_type",
@@ -103,56 +232,28 @@ def _build(
         "outside",
     }:
         raise ValueError("计划仓库字段不完整")
-    for side in (source, target):
-        if side["repo_type"] != "model" or endpoint(side["site"]) != side["site"]:
-            raise ValueError("计划仅支持明确站点上的模型仓库")
-    if source["revision"] is not None:
-        revision(source["revision"])
-        if (
-            len(source["revision"]) == 40
-            and all(c in "0123456789abcdef" for c in source["revision"])
-            and source["commit"] != source["revision"]
-        ):
-            raise ValueError("指定源提交与固定版本不一致")
-    hex_id(source["commit"], 40)
+    if target["repo_type"] != "model" or endpoint(target["site"]) != target["site"]:
+        raise ValueError("计划仅支持明确站点上的模型仓库")
     Head(target["branch"], target["visibility"], target["commit"])
     if target["prior_state"] is not None:
         hex_id(target["prior_state"])
     hex_id(target["outside"])
     scope_check(scope)
-    if (
-        policy.keys() - {"license", "allow_lfs_attributes"}
-        != {"overwrite", "create_private", "publication"}
-        or type(policy["create_private"]) is not bool
-        or policy["publication"] not in ("single", "batched")
-    ):
-        raise ValueError("不支持的同步策略")
+    policy_check(policy)
     if "allow_lfs_attributes" in policy and (
         policy["allow_lfs_attributes"] is not True
         or selected(ATTRIBUTES, scope)
         or target["commit"] is None
     ):
         raise ValueError("仅允许给已有仓库中同步范围外的 .gitattributes 追加 LFS 规则")
-    if "license" in policy and (
-        not policy["create_private"]
-        or not isinstance(policy["license"], str)
-        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", policy["license"])
-    ):
-        raise ValueError("建仓许可无效，--license 需与 --create-private 一起使用")
     if target["commit"] is None and "license" not in policy:
-        raise ValueError(
-            "新建私有仓库的计划缺少许可，请核对源仓库或使用 --license 重新规划"
-        )
+        raise ValueError("无法确定建仓许可，请核对源仓库后用 --license 指定")
     if target["commit"] is None and (
         not policy["create_private"]
         or target["prior_state"]
         or target["outside"] != digest({})
     ):
         raise ValueError("待创建仓库的前置条件错误")
-    if not isinstance(policy["overwrite"], list) or policy["overwrite"] != sorted(
-        set(policy["overwrite"])
-    ):
-        raise ValueError("覆盖列表无效")
     overrides = set(policy["overwrite"])
     if datetime.fromisoformat(created_at).tzinfo is None:
         raise ValueError("计划时间缺少时区")
@@ -168,6 +269,19 @@ def _build(
         r["path"]: "0" * 64 for r in rows if r["source"] and not r["source"]["sha256"]
     }
     envelope = ENVELOPE
+    binding = None
+    if source_plan_id is not None:
+        # Restore decisions from the immutable initial MS tree after a machine
+        # switch. Account for long lists of authorized paths in every lock.
+        binding = {
+            "execution_id": "0" * 64,
+            "batches": len(rows),
+            "target": {
+                k: target[k] for k in ("uri", "site", "branch", "visibility", "commit")
+            },
+            "policy": policy,
+        }
+        envelope += 4 * ((len(canonical({"binding": binding})) + 2) // 3)
     if pending and schema_version >= 2:
         envelope += 4 * ((len(canonical({"git_sha256": pending})) + 2) // 3)
     used = envelope
@@ -269,15 +383,23 @@ def _build(
         "files": files,
         "created_at": created_at,
     }
-    plan["plan_id"] = plan_id(plan)
+    plan["summary"] = _summary(files)
+    if binding is None:
+        plan["plan_id"] = plan_id(plan)
+    else:
+        plan["plan_id"] = hex_id(source_plan_id)
+        binding["batches"] = plan["summary"]["batches"]
+        binding["execution_id"] = digest(
+            {"source_plan": source_plan_id, "decisions": plan_id(plan)}
+        )
+        plan["binding"] = binding
     check_budget(
         final_actions(plan, "0" * 40, pending), "ms-io verified " + plan["plan_id"]
     )
     if batch > 1 and policy["publication"] != "batched":
         raise ValueError(
-            f"需要 {batch} 批内容提交，审阅中间版本风险后请使用 --allow-batches 重新规划"
+            f"需要 {batch} 批内容提交，审阅中间版本风险后请使用 --allow-batches"
         )
-    plan["summary"] = _summary(files)
     return plan
 
 
@@ -336,13 +458,11 @@ def make_plan(
     license_id: str | None = None,
     allow_batches: bool = False,
     allow_lfs_attributes: bool | None = None,
-    schema_version: int = SCHEMA_VERSION,
+    schema_version: int = BOUND_VERSION,
+    source_plan_id: str | None = None,
 ) -> dict:
     """Compare already collected evidence. No network calls or side effects."""
-    scope = {
-        "allow": sorted(set(patterns(allow))),
-        "ignore": sorted(set(patterns(ignore))),
-    }
+    scope = _scope(allow, ignore)
     src = {
         p: f for p, f in user_files(source, source=True).items() if selected(p, scope)
     }
@@ -353,7 +473,7 @@ def make_plan(
         # never expand its scope or change its reviewed policy and ID.
         attrs = dst.get(ATTRIBUTES)
         allow_lfs_attributes = (
-            schema_version == SCHEMA_VERSION
+            schema_version == BOUND_VERSION
             and head.commit is not None
             and not selected(ATTRIBUTES, scope)
             and attrs is not None
@@ -399,6 +519,7 @@ def make_plan(
         rows,
         now(),
         schema_version,
+        source_plan_id,
     )
 
 
@@ -409,15 +530,24 @@ def validate_plan(plan: dict) -> dict:
             raise ValueError("不支持的同步计划类型或版本")
         if not isinstance(plan["files"], list) or plan_id(plan) != plan["plan_id"]:
             raise ValueError("同步计划摘要不匹配")
-        expected = _build(
-            plan["source"],
-            plan["target"],
-            plan["scope"],
-            plan["policy"],
-            plan["files"],
-            plan["created_at"],
-            plan["schema_version"],
-        )
+        if plan["schema_version"] == SCHEMA_VERSION:
+            expected = _source_plan(
+                plan["source"],
+                plan["scope"],
+                plan["files"],
+                plan["created_at"],
+                plan["license"],
+            )
+        else:
+            expected = _build(
+                plan["source"],
+                plan["target"],
+                plan["scope"],
+                plan["policy"],
+                plan["files"],
+                plan["created_at"],
+                plan["schema_version"],
+            )
         ordered = {**plan, "files": sorted(plan["files"], key=lambda r: r["path"])}
         if canonical(ordered) != canonical(expected):
             raise ValueError("同步计划动作、字段或统计不匹配")
@@ -428,8 +558,27 @@ def validate_plan(plan: dict) -> dict:
 
 def show(plan: dict) -> None:
     """Display every decision and all unknowns, without network access."""
-    src, dst = plan["source"], plan["target"]
+    src = plan["source"]
     print("sync", plan["plan_id"], f"v{plan['schema_version']}")
+    if plan["schema_version"] == SCHEMA_VERSION:
+        print(src["uri"], src["site"], src["revision"] or "default", src["commit"])
+        print("scope", canonical(plan["scope"]).decode())
+        print("HF 建仓许可", plan["license"] or "未识别，需新建仓库时用 --license 指定")
+        print("summary", canonical(plan["summary"]).decode())
+        print(
+            "仅含 HF 源清单。执行 sync 时指定 ms://owner/repo，再确定冲突、跳过与发布批次。"
+        )
+        for f in plan["files"]:
+            print(
+                f["transfer"],
+                f["source"]["storage"],
+                f["source"]["size"],
+                f["path"],
+                f.get("reason", ""),
+                sep="\t",
+            )
+        return
+    dst = plan["target"]
     print(
         src["uri"],
         src["site"],

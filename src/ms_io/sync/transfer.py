@@ -209,7 +209,7 @@ class Transfer:
             f = self._read_git(path, File(**row["source"]), staged)
             if row.get("require_match") and f.sha256 != row["target"]["sha256"]:
                 raise ValueError(
-                    f"首次接管发现目标内容不同 {path}，请核对后终止并用 --overwrite-path 重新规划"
+                    f"首次接管发现目标内容不同 {path}，请核对后终止同步。确认覆盖时用 --overwrite-path 指定该路径"
                 )
             self.git_sha256[path] = hex_id(f.sha256)
             if row["storage"] == "git":

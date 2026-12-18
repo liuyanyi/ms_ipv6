@@ -1,6 +1,7 @@
 """Tool-owned remote state, separated from user files and checked before use."""
 
 import hashlib
+import re
 from dataclasses import dataclass, replace
 
 from ..plans import canonical, digest, parse_json, selected
@@ -12,6 +13,7 @@ from .model import (
     STATE,
     TOOLS,
     File,
+    Head,
     Tree,
     endpoint,
     file_path,
@@ -57,6 +59,82 @@ def identity_check(value: dict) -> None:
     ):
         raise ValueError("历史文件元数据无效")
     hex_id(value["sha256"])
+
+
+def _valid_license(value: object) -> bool:
+    return isinstance(value, str) and bool(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}", value)
+    )
+
+
+def policy_check(policy: dict) -> None:
+    """Validate the common execution policy of local plans and remote records."""
+    if (
+        not isinstance(policy, dict)
+        or policy.keys() - {"license", "allow_lfs_attributes"}
+        != {"overwrite", "create_private", "publication"}
+        or type(policy["create_private"]) is not bool
+        or policy["publication"] not in ("single", "batched")
+    ):
+        raise ValueError("不支持的同步策略")
+    if "license" in policy and (
+        not policy["create_private"] or not _valid_license(policy["license"])
+    ):
+        raise ValueError("建仓许可无效，--license 需与 --create-private 一起使用")
+    paths = policy["overwrite"]
+    if (
+        not isinstance(paths, list)
+        or not all(isinstance(path, str) for path in paths)
+        or paths != sorted(set(paths))
+    ):
+        raise ValueError("覆盖列表无效")
+
+
+def _check_binding(record: dict) -> None:
+    """V3 records carry the information needed to replay the exact target diff."""
+    if "binding" not in record:
+        return
+    binding = record["binding"]
+    if not isinstance(binding, dict) or binding.keys() != {
+        "execution_id",
+        "batches",
+        "target",
+        "policy",
+    }:
+        raise ValueError("目标绑定记录无效")
+    hex_id(binding["execution_id"])
+    if type(binding["batches"]) is not int or binding["batches"] < 0:
+        raise ValueError("绑定批次数无效")
+    target = binding["target"]
+    if not isinstance(target, dict) or target.keys() != {
+        "uri",
+        "site",
+        "branch",
+        "visibility",
+        "commit",
+    }:
+        raise ValueError("目标绑定字段无效")
+    repo_id(target["uri"], "ms")
+    if endpoint(target["site"]) != target["site"]:
+        raise ValueError("绑定站点无效")
+    Head(target["branch"], target["visibility"], target["commit"])
+    if "target_start" in record and record["target_start"] != target["commit"]:
+        raise ValueError("锁和目标绑定的起始版本不一致")
+    if "target" in record and record["target"] != {
+        k: target[k] for k in ("uri", "site", "branch")
+    }:
+        raise ValueError("目标绑定与成功记录不一致")
+    policy = binding["policy"]
+    policy_check(policy)
+    if (
+        policy["create_private"] != (target["commit"] is None)
+        or ("license" in policy) != policy["create_private"]
+        or (
+            "allow_lfs_attributes" in policy
+            and policy["allow_lfs_attributes"] is not True
+        )
+    ):
+        raise ValueError("目标绑定策略无效")
 
 
 def git_digest_paths(plan: dict, completed: int | None = None) -> set[str]:
@@ -138,6 +216,7 @@ class Control:
             not self.state
             or not self.manifest
             or self.state["plan_id"] != plan["plan_id"]
+            or self.state.get("binding") != plan.get("binding")
         ):
             return None
         files = self.manifest["files"]
@@ -167,7 +246,7 @@ def read_control(
     if LOCK in tree:
         lock = _read(ms, tree, commit, LOCK, known.lock)
         if (
-            lock.keys() - {"git_sha256"}
+            lock.keys() - {"git_sha256", "binding"}
             != {
                 "format",
                 "plan_id",
@@ -188,6 +267,7 @@ def read_control(
         hex_id(lock["parent"], 40)
         if lock["target_start"] is not None:
             hex_id(lock["target_start"], 40)
+        _check_binding(lock)
         hashes = lock.get("git_sha256", {})
         if not isinstance(hashes, dict):
             raise ValueError("锁中的普通文件摘要无效")
@@ -201,7 +281,7 @@ def read_control(
         raise ValueError("成功基线不完整")
     state = _read(ms, tree, commit, STATE, known.state)
     manifest = _read(ms, tree, commit, MANIFEST, known.manifest)
-    if state.keys() != {
+    if state.keys() - {"binding"} != {
         "format",
         "plan_id",
         "source",
@@ -216,6 +296,7 @@ def read_control(
         or digest(manifest) != state["manifest_sha256"]
     ):
         raise ValueError("目标状态来源或清单摘要不匹配")
+    _check_binding(state)
     source = state["source"]
     if not isinstance(source, dict) or source.keys() != {"uri", "site"}:
         raise ValueError("历史来源不完整")
@@ -256,6 +337,7 @@ def lock_data(
         "run_id": run_id,
         "source_commit": plan["source"]["commit"],
         "target_start": plan["target"]["commit"],
+        **({"binding": plan["binding"]} if "binding" in plan else {}),
         "created_at": created_at or now(),
         "completed": completed,
         **({"git_sha256": hashes.copy()} if hashes else {}),
@@ -281,6 +363,7 @@ def records(
     state = {
         "format": FORMAT,
         "plan_id": plan["plan_id"],
+        **({"binding": plan["binding"]} if "binding" in plan else {}),
         "source": {k: plan["source"][k] for k in ("uri", "site")},
         "source_commit": plan["source"]["commit"],
         "target": {k: plan["target"][k] for k in ("uri", "site", "branch")},

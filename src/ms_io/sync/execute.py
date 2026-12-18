@@ -8,11 +8,14 @@ from .actions import check_budget, inline
 from .attributes import ATTRIBUTES, check_append
 from .hf import HuggingFace
 from .http import CHUNK, RemoteError
-from .model import LOCK, STATE, File, Head
+from .model import LOCK, STATE, TOOLS, File, Head
 from .ms import ModelScope
-from .plan import outside_hash, validate_plan
+from .plan import SCHEMA_VERSION, outside_hash, validate_plan
 from .snapshot import (
     Snapshot,
+    TargetOptions,
+    bind_snapshot,
+    bind_target,
     compare,
     observe,
     snapshot_at,
@@ -27,11 +30,9 @@ POLL_DELAYS = (0, 0.5, 1, 2) + (4,) * 8
 
 def check_sites(hf: HuggingFace, ms: ModelScope, plan: dict) -> None:
     """Never send credentials to a site selected only by a plan file."""
-    if (hf.uri, hf.site, ms.uri, ms.site) != (
-        plan["source"]["uri"],
-        plan["source"]["site"],
-        plan["target"]["uri"],
-        plan["target"]["site"],
+    if (hf.uri, hf.site) != (plan["source"]["uri"], plan["source"]["site"]) or (
+        "target" in plan
+        and (ms.uri, ms.site) != (plan["target"]["uri"], plan["target"]["site"])
     ):
         raise ValueError("执行站点或仓库与计划不符，请重新规划")
 
@@ -47,20 +48,47 @@ class Executor:
         *,
         workers: int = 1,
         transfer_budget: int | None = None,
+        options: TargetOptions | None = None,
     ):
-        self.plan = validate_plan(plan)
-        check_sites(hf, ms, self.plan)
+        self.original = validate_plan(plan)
+        check_sites(hf, ms, self.original)
+        self.options = options or TargetOptions()
+        if "target" in self.original and self.options != TargetOptions():
+            raise ValueError("旧同步计划已固定目标和策略，不接受执行时修改")
         self.hf = hf
         self.ms = ms
-        self.target = self.plan["target"]
-        self.branch = self.target["branch"]
         self.current: Snapshot
-        self.batches = self.plan["summary"]["batches"]
         self.workers = workers
         self.transfer_budget = transfer_budget
 
-    def _begin_attempt(self) -> None:
+    def _begin_attempt(self, *, recovery: bool) -> None:
         """Only the remote checkpoint survives a previous run, including cancellation."""
+        if not self.ms.headers:
+            raise ValueError("同步写入需要 MODELSCOPE_API_TOKEN")
+        if self.original["schema_version"] == SCHEMA_VERSION:
+            if recovery and self.options != TargetOptions(branch=self.options.branch):
+                raise ValueError("恢复或终止时不能改动原同步策略")
+            self.plan, self.current = bind_target(
+                self.ms, self.original, self.options, recovery=recovery
+            )
+        else:
+            self.plan = self.original
+            target = self.plan["target"]
+            self.current = observe(
+                self.ms, target["branch"], allow_missing=target["commit"] is None
+            )
+            if self.current.head.visibility != target["visibility"]:
+                raise ValueError("目标可见性与计划不同")
+        self._configure_transfer()
+        self.run_id = secrets.token_hex(16)
+        self.completed = 0
+        self._validated_outside: str | None = None
+
+    def _configure_transfer(self) -> None:
+        """Use the resolved target actions for all source and PUT budgets."""
+        self.target = self.plan["target"]
+        self.branch = self.target["branch"]
+        self.batches = self.plan["summary"]["batches"]
         self.transfer = Transfer(
             self.hf,
             self.ms,
@@ -69,19 +97,6 @@ class Executor:
             self._guard,
             transfer_budget=self.transfer_budget,
         )
-        self.run_id = secrets.token_hex(16)
-        self.completed = 0
-        self._validated_outside: str | None = None
-        if not self.ms.headers:
-            raise ValueError("同步写入需要 MODELSCOPE_API_TOKEN")
-
-    def _observe_target(self) -> Snapshot:
-        snap = observe(
-            self.ms, self.branch, allow_missing=self.target["commit"] is None
-        )
-        if snap.head.visibility != self.target["visibility"]:
-            raise ValueError("目标可见性与计划不同")
-        return snap
 
     def _guard(self, expected_owner: str | None = None) -> None:
         # A full commit ID also pins the exact previously read lock bytes.
@@ -367,10 +382,32 @@ class Executor:
             )
         )
 
+    def _create_private(self) -> None:
+        """Recheck absence. Never overwrite provider initialization on creation."""
+        if (
+            not self.plan["policy"]["create_private"]
+            or self.ms.head(self.branch, allow_missing=True) != self.current.head
+        ):
+            raise ValueError("不允许创建目标仓库")
+        self.ms.create_private(self.plan["policy"]["license"])
+        self.current = observe(self.ms, self.branch)
+        if self.current.head.visibility != "private":
+            raise ValueError("新建仓库权限不符，请先核对目标仓库")
+        if not self.current.tree:
+            return
+        if self.original["schema_version"] != SCHEMA_VERSION or any(
+            path in TOOLS or selected(path, self.original["scope"])
+            for path in self.current.tree
+        ):
+            raise ValueError("新建仓库含初始化内容，请先用 ms-io sync status 核对")
+        # Only excluded initialization files exist. Pin the actual initial
+        # commit so that outside-scope changes are checked even after takeover.
+        self.plan = bind_snapshot(self.ms, self.original, self.current, self.options)
+        self._configure_transfer()
+
     def _preflight(self, *, resume: bool, expected_run_id: str | None) -> bool:
         """Check the pinned start, recovery marker or existing success before writing."""
         target = self.target
-        self.current = self._observe_target()
         snap = self.current
         if resume or snap.control.lock:
             lock = self._require_lock(expected_run_id)
@@ -382,18 +419,14 @@ class Executor:
             self.completed = lock["completed"]
             self.transfer.git_sha256.update(lock.get("git_sha256", {}))
         elif snap.head.commit is None:
-            if (
-                not self.plan["policy"]["create_private"]
-                or self.ms.head(self.branch, allow_missing=True) != snap.head
-            ):
-                raise ValueError("不允许创建目标仓库")
-            self.ms.create_private(self.plan["policy"]["license"])
-            self.current = observe(self.ms, self.branch)
-            if self.current.head.visibility != "private" or self.current.tree:
-                raise ValueError("新建仓库含初始化内容或权限不符，请重新规划")
+            self._create_private()
         else:
-            previous = snap.control.recorded_digests(self.plan)
-            if previous is not None and snap.tree[STATE].last_change == snap.commit:
+            previous = (
+                snap.control.recorded_digests(self.plan)
+                if STATE in snap.tree and snap.tree[STATE].last_change == snap.commit
+                else None
+            )
+            if previous is not None:
                 self.transfer.git_sha256.update(previous)
                 self.completed = self.batches
                 return False
@@ -405,8 +438,7 @@ class Executor:
 
     def abort(self, *, expected_run_id: str | None = None) -> dict:
         """End the interrupted sync without rolling back files or advancing state."""
-        self._begin_attempt()
-        self.current = self._observe_target()
+        self._begin_attempt(recovery=True)
         owner = self._require_lock(expected_run_id)["run_id"]
         self._commit([inline(LOCK, b"", "delete")], "abort", None, expected_owner=owner)
         self._guard()
@@ -431,14 +463,20 @@ class Executor:
         """Start an unlocked plan or explicitly resume a matching checkpoint."""
         wall = time.monotonic()
         cpu = time.process_time()
-        self._begin_attempt()
         if expected_run_id is not None and not resume:
             raise ValueError("指定 RUN_ID 时必须明确恢复或终止")
+        self._begin_attempt(recovery=resume)
         summary = self.plan["summary"]
         if summary["blocked"] or summary["conflicts"]:
-            raise ValueError("存在未解决的冲突或缺失证据，无法执行")
-        metrics = self.transfer.metrics
+            details = "，".join(
+                f"{row['path']} ({row['reason']})"
+                for row in self.plan["files"]
+                if row["publish"] in ("BLOCKED", "CONFLICT")
+            )
+            raise ValueError("存在未解决的冲突或缺失证据，无法执行 " + details)
         active = self._preflight(resume=resume, expected_run_id=expected_run_id)
+        metrics = self.transfer.metrics
+        summary = self.plan["summary"]
         metrics.preflight_seconds = time.monotonic() - wall
         if active:
             lock = self.current.control.lock
@@ -482,6 +520,9 @@ class Executor:
         return {
             **report,
             "plan_id": self.plan["plan_id"],
+            "target": {
+                k: self.target[k] for k in ("uri", "site", "branch", "visibility")
+            },
             "content_commit": content_commit,
             "commit": self.current.commit,
             "baseline_recorded": self.current.control.lock is None,

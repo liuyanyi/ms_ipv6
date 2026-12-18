@@ -2,19 +2,12 @@
 
 from dataclasses import dataclass
 
-from modelscope_hub.constants import License
-
 from ..plans import selected
 from .hf import HuggingFace
-from .model import LOCK, STATE, TOOLS, Head, Tree, hex_id, revision
+from .model import LOCK, STATE, TOOLS, File, Head, Tree, hex_id, revision
 from .ms import ModelScope
-from .plan import make_plan
+from .plan import CREATION_LICENSES, SCHEMA_VERSION, make_plan, make_source_plan
 from .state import Control, git_digest_paths, read_control, source_file, user_files
-
-# Never choose an SDK default or translate a custom license into "Other".
-_CREATION_LICENSES = {
-    item.value.lower(): item.value for item in License if item != License.OTHER
-}
 
 
 @dataclass
@@ -37,6 +30,7 @@ class Snapshot:
         return (
             lock is not None
             and lock["plan_id"] == plan["plan_id"]
+            and lock.get("binding") == plan.get("binding")
             and lock["source_commit"] == plan["source"]["commit"]
             and lock["target_start"] == target["commit"]
             and lock["completed"] <= plan["summary"]["batches"]
@@ -66,6 +60,147 @@ def snapshot_at(
     return Snapshot(head, tree, read_control(ms, tree, head.commit, head.branch, known))
 
 
+def plan_from_hf(
+    hf: HuggingFace,
+    *,
+    ref: str | None = None,
+    allow: list[str] | None = None,
+    ignore: list[str] | None = None,
+) -> dict:
+    """Resolve only HF metadata. The caller does not need an MS client or token."""
+    commit, source, declared = hf.snapshot_with_license(ref)
+    return make_source_plan(
+        source_uri=hf.uri,
+        source_site=hf.site,
+        ref=ref,
+        commit=commit,
+        source=source,
+        license_id=CREATION_LICENSES.get(declared or ""),
+        allow=allow,
+        ignore=ignore,
+    )
+
+
+@dataclass(frozen=True)
+class TargetOptions:
+    """Execution choices which cannot be inferred from an HF source listing."""
+
+    branch: str | None = None
+    overwrite: list[str] | None = None
+    create_private: bool = False
+    license_id: str | None = None
+    allow_batches: bool = False
+
+    def __post_init__(self) -> None:
+        if self.branch is not None:
+            revision(self.branch)
+        if self.license_id is not None and not self.create_private:
+            raise ValueError("--license 需与 --create-private 一起使用")
+
+
+def bind_snapshot(
+    ms: ModelScope, plan: dict, start: Snapshot, options: TargetOptions
+) -> dict:
+    """Use the same three-way comparison on first start and cross-machine recovery."""
+    if start.control.lock:
+        raise ValueError("目标起点已存在锁，不能开始同步")
+    source = plan["source"]
+    missing = start.head.commit is None
+    if missing and not options.create_private:
+        raise ValueError("目标仓库不存在，需要新建私有仓库时请使用 --create-private")
+    license_id = (
+        options.license_id if options.license_id is not None else plan["license"]
+    )
+    return make_plan(
+        source_uri=source["uri"],
+        source_site=source["site"],
+        ref=source["revision"],
+        commit=source["commit"],
+        source={r["path"]: File(**r["source"]) for r in plan["files"]},
+        target_uri=ms.uri,
+        target_site=ms.site,
+        head=start.head,
+        target=start.tree,
+        baseline=start.control.baseline(source["uri"], source["site"]),
+        prior_state=start.control.fingerprint(),
+        allow=plan["scope"]["allow"],
+        ignore=plan["scope"]["ignore"],
+        overwrite=options.overwrite,
+        create_private=missing,
+        license_id=license_id if missing else None,
+        allow_batches=options.allow_batches,
+        source_plan_id=plan["plan_id"],
+    )
+
+
+def _restore(ms: ModelScope, plan: dict, snap: Snapshot) -> dict | None:
+    """Restore only a matching execution. Never infer recovery from today's diff."""
+    record = snap.control.lock or snap.control.state
+    if not record or record["plan_id"] != plan["plan_id"] or "binding" not in record:
+        return None
+    binding = record["binding"]
+    target = binding["target"]
+    if (target["uri"], target["site"], target["branch"], target["visibility"]) != (
+        ms.uri,
+        ms.site,
+        snap.head.branch,
+        snap.head.visibility,
+    ):
+        return None
+    policy = binding["policy"]
+    start = snapshot_at(
+        ms,
+        Head(target["branch"], target["visibility"], target["commit"]),
+        known=snap.control,
+    )
+    restored = bind_snapshot(
+        ms,
+        plan,
+        start,
+        TargetOptions(
+            overwrite=policy["overwrite"],
+            create_private=policy["create_private"],
+            license_id=policy.get("license"),
+            allow_batches=policy["publication"] == "batched",
+        ),
+    )
+    if restored["binding"] != binding:
+        raise ValueError("无法复现原同步的目标起点、策略或文件动作")
+    return restored
+
+
+def bind_target(
+    ms: ModelScope, plan: dict, options: TargetOptions, *, recovery: bool
+) -> tuple[dict, Snapshot]:
+    """Pin MS once per invocation, before creation, transfers or lock acquisition."""
+    snap = observe(ms, options.branch, allow_missing=True)
+    if snap.control.lock:
+        if not recovery:
+            raise ValueError(
+                "目标分支已锁定。请先用 ms-io sync status 核对，确认旧进程已停止后"
+                "用 --resume 恢复或用 --abort 终止"
+            )
+        restored = _restore(ms, plan, snap)
+        if restored is None:
+            raise ValueError("其他计划持锁，或锁与当前目标仓库、分支或可见性不符")
+        return restored, snap
+    if recovery:
+        raise ValueError(
+            "目标分支没有锁，不能恢复或终止。请用 ms-io sync status 核对文件与基线"
+        )
+    state = snap.control.state
+    if (
+        state
+        and state["plan_id"] == plan["plan_id"]
+        and snap.tree[STATE].last_change == snap.commit
+    ):
+        restored = _restore(ms, plan, snap)
+        if restored is None:
+            raise ValueError("目标分支或可见性与成功记录不符")
+        return restored, snap
+    return bind_snapshot(ms, plan, snap, options), snap
+
+
 def plan_from_sites(
     hf: HuggingFace,
     ms: ModelScope,
@@ -92,7 +227,7 @@ def plan_from_sites(
         )
     commit, source, declared = hf.snapshot_with_license(ref)
     if target.head.commit is None and create_private and license_id is None:
-        license_id = _CREATION_LICENSES.get(declared or "")
+        license_id = CREATION_LICENSES.get(declared or "")
         if not license_id:
             raise ValueError(
                 "无法从 HF 元数据确定唯一且可识别的建仓许可，请核对源仓库后用 --license 指定"
@@ -159,15 +294,34 @@ def compare(plan: dict, tree: Tree, git_sha256: dict[str, str] | None = None) ->
     return report
 
 
-def inspect_target(ms: ModelScope, plan: dict) -> dict:
+def inspect_target(ms: ModelScope, plan: dict, *, branch: str | None = None) -> dict:
     """Compare files against the plan and report the lock without changing it."""
-    target = plan["target"]
-    snap = observe(ms, target["branch"], allow_missing=target["commit"] is None)
-    if snap.head.visibility != target["visibility"]:
+    if plan["schema_version"] == SCHEMA_VERSION:
+        if branch is not None:
+            revision(branch)
+        snap = observe(ms, branch, allow_missing=True)
+        if snap.control.lock:
+            plan = _restore(ms, plan, snap) or plan
+        elif (
+            (state := snap.control.state)
+            and state["plan_id"] == plan["plan_id"]
+            and "binding" in state
+        ):
+            # The successful manifest already attests the complete source
+            # scope. A file comparison does not need the historical MS tree.
+            binding = state["binding"]
+            plan = {**plan, "target": binding["target"], "binding": binding}
+    else:
+        if branch is not None:
+            raise ValueError("旧同步计划已固定目标分支")
+        target = plan["target"]
+        snap = observe(ms, target["branch"], allow_missing=target["commit"] is None)
+    target = plan.get("target")
+    if target and snap.head.visibility != target["visibility"]:
         raise ValueError("目标可见性已变化")
     lock = snap.control.lock
-    matches = snap.matches_lock(plan)
-    hashes = snap.control.recorded_digests(plan)
+    matches = target is not None and snap.matches_lock(plan)
+    hashes = snap.control.recorded_digests(plan) if target else None
     recorded = bool(
         hashes is not None
         and not lock
@@ -179,15 +333,21 @@ def inspect_target(ms: ModelScope, plan: dict) -> dict:
         if matches:
             hashes = lock.get("git_sha256", {})
     elif recorded:
-        completed = plan["summary"]["batches"]
-    elif snap.head.commit == target["commit"]:
+        completed = plan.get("binding", plan["summary"])["batches"]
+    elif target is None or snap.head.commit == target["commit"]:
         completed = 0
     report = compare(plan, snap.tree, hashes)
-    if ms.head(target["branch"], allow_missing=target["commit"] is None) != snap.head:
+    if ms.head(snap.head.branch, allow_missing=snap.head.commit is None) != snap.head:
         raise ValueError("核验期间目标分支已移动")
     return {
         **report,
         "plan_id": plan["plan_id"],
+        "target": {
+            "uri": ms.uri,
+            "site": ms.site,
+            "branch": snap.head.branch,
+            "visibility": snap.head.visibility if snap.head.commit else None,
+        },
         "commit": snap.head.commit,
         "tools": sorted(TOOLS.intersection(snap.tree)),
         "lock": (
@@ -203,7 +363,7 @@ def inspect_target(ms: ModelScope, plan: dict) -> dict:
         "visible_files": report["matched"]
         + len(report["mismatch"])
         + len(report["unverifiable"]),
-        "target_moved": snap.head.commit != target["commit"],
+        "target_moved": snap.head.commit != target["commit"] if target else None,
         "uncommitted_blobs": "unknown",
         "baseline_recorded": recorded,
     }
