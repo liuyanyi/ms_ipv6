@@ -5,7 +5,7 @@
 - 发行包和 CLI 更名为 `ms-io`，模块迁入 `src/ms_io`。下载使用 `download plan`、`download test` 和 `download`。同步使用 `sync plan`、`sync` 和 `sync status`。两类计划都可用 `show` 离线审阅。
 - 精简 CLI。版本查询统一用 `ms-io --version`，下载覆盖统一用 `--overwrite`。移除 `ms-io version` 和 `--no-skip-existing`。同步规划省略 `-o` 时按源仓和计划 ID 自动命名。
 - 支持 `ms://owner/repo`、仓库 ID 简写及旧 v1 下载计划。新计划包含类型和摘要，执行前检查路径与内容。
-- `sync plan --branches HF[:MS] ...` 和 `--all-branches` 一次固定多个 HF 分支，生成一份 v4 计划。默认 `main → master`，其余同名。`show` 离线列出映射、提交、许可与大小。移除独立的分支查询命令。
+- **同步规划默认范围扩大到全部 HF 分支。** `sync plan` 和显式 `--all-branches` 一样生成一份 v4 计划。`main → master`，其余同名。用 `--branches HF[:MS] ...` 缩小范围或改名。原先只同步主分支的脚本请显式指定 `--revision main` 或实际分支名。历史计划仍按原范围执行。`show` 离线列出映射、提交、许可与大小。移除独立的分支查询命令。
 - 多分支同步先预检再按顺序执行，共享本次读取预算。`--branch HF` 可单独预演、执行、核对或恢复。整组恢复复核已完成分支并继续剩余工作。终止、指定锁 ID 和授权覆盖时必须单选。终端显示 Rich 汇总，重定向输出 JSON。
 - 两种 `plan` 仍支持多个 `--revision`，每个版本保存独立计划。下载显式选择 MS 模型分支时固定提交。单版本同步按 `--target-revision` 选择目标分支。
 - 在 ModelScope 中国站，正式 `sync` 自动创建显式指定或多分支计划中已映射的缺失目标分支。新分支从空提交开始，独立保存文件、锁和成功记录。预演标记 `create_branch`，执行报告 `branch_created`，状态报告 `branch_exists`。建仓仍需 `--create-private`。
@@ -13,7 +13,7 @@
 - `download PLAN --local-dir DIR --dry-run` 只读本地路径和大小。区分新增、跳过、覆盖和路径阻断，并报告大小不符及未知大小的文件。
 - 下载失败返回非零退出码。带查询参数的 CDN 地址在执行时重新获取。
 - 增加实验性 HF → ModelScope 模型同步。支持固定版本快照、三方计划、流式传输和显式接管。HTTP 发布要求同一目标分支同时只有一个发布进程，进程内可并行传输文件。
-- 单版本同步计划升级至 v3。`ms-io sync plan hf://owner/model` 只读取 HF 源元数据，`ms-io sync PLAN ms://owner/copy` 在启动时选定目标和分支，进行三方比较。`sync status PLAN ms://owner/copy` 只读 MS 元数据与控制文件。MS 文件核验依赖 API 提供的大小与 SHA-256，删除摘要补算预算和强制复算选项。
+- 单版本同步计划升级至 v3。`ms-io sync plan hf://owner/model --revision main` 只读取 HF 源元数据，`ms-io sync PLAN ms://owner/copy` 在启动时选定目标和分支，进行三方比较。`sync status PLAN ms://owner/copy` 只读 MS 元数据与控制文件。MS 文件核验依赖 API 提供的大小与 SHA-256，删除摘要补算预算和强制复算选项。
 - 新计划重传 HF 普通 Git 文件。执行时在同一次读取中校验 Git 对象 ID、计算 SHA-256，并将摘要随批次写入锁，成功后写入清单。只有 HF LFS 文件参与按摘要跳过与去重。原 v1、v2 计划仍使用已固定的目标、动作、批次和预算。
 - `sync PLAN TARGET --dry-run` 只读预演目标动作、批次、冲突和首轮 HF 读取量，区分必读量与待协商的 LFS 对象。终端使用 Rich，重定向输出完整 JSON。
 - `--resume --dry-run` 校验原锁与已提交批次，只报告剩余工作量。预演分开报告 `ready` 和 `budget_status`，`sync status` 逐路径给出 `unverifiable_reasons`。

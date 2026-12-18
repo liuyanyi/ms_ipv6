@@ -18,12 +18,12 @@
 
 ## 本轮多分支计划与同步
 
-从 `439a464` 继续，已移除独立的分支查询命令。`4b0326d` 共享模拟 Git 服务，`ea1a62e` 实现多分支计划、发布和恢复，`b481bc3` 补全多分支端到端模拟回归。入口见[命令示例](../README.md#按硬件选择模型分支)、[计划格式](modelscope-io.md#计划格式与兼容性)与[执行和恢复](sync.md#多分支同步)。
+从 `439a464` 继续，已移除独立的分支查询命令。`4b0326d` 共享模拟 Git 服务，`ea1a62e` 实现多分支计划、发布和恢复，`b481bc3` 补全多分支端到端模拟回归。`0aae9b9` 将全部 HF 分支设为默认规划范围。入口见[命令示例](../README.md#按硬件选择模型分支)、[计划格式](modelscope-io.md#计划格式与兼容性)与[执行和恢复](sync.md#多分支同步)。
 
-- `sync plan SOURCE --branches main gb202 source -o multi.json` 和 `--all-branches` 生成一份 v4 JSON。一次 HF 分支查询固定提交，按提交收集元数据，不访问 MS。默认 `main → master`，其余同名，可用 `gb202:blackwell` 改名。标签或固定提交仍用 `--revision`，分别生成 v3 计划。
+- **默认同步全部分支。** `sync plan SOURCE -o multi.json` 和显式指定 `--all-branches` 等效，即使源仓只有一个分支，也生成一份 v4 JSON。可用 `--branches main gb202 source` 限定范围。一次 HF 分支查询固定提交，按提交收集元数据，不访问 MS。默认 `main → master`，其余同名，可用 `gb202:blackwell` 改名。只需一个版本、标签或固定提交时用 `--revision REF`，分别生成 v3 计划。历史 v3 计划即使未指定版本也不扩大范围。执行不追加规划后新出现的分支。
 - `sync multi.json TARGET --dry-run` 预演整份，去掉 `--dry-run` 正式执行。先预检所有选定分支，按顺序同步，分支之间共用本次源读取预算。既有分支复查分支头和可见性。新分支沿用中国站空根协议。建仓只执行一次，再核对所有分支与初始化内容。许可必须统一且均已识别，缺仓时也可显式提供 `--license`。
 - 各成员使用独立 v3 计划 ID 和目标绑定，没有跨分支事务。任一失败停止，保留之前发布的内容。用原 JSON 查询 `sync status`。整组 `--resume` 需有匹配锁或仍在分支头的本计划成功记录。它复核已完成分支、接管匹配锁、启动待处理分支。单选使用 `--branch HF源分支`，终止、指定锁 ID 和授权覆盖必须单选。
-- [真实只读验证](s0.md#flare-多分支规划)用 FLARE 三个分支共 258 项、566,458,128,343 字节。测试仓 `master` 已有内容，默认映射报告 4 个冲突、8 项独有。改为三个新映射后预演通过。两次均未传输模型正文，测试仓 14 个分支头不变。未在真实站点执行整组发布。多分支实际写入、共享预算、接管与终止仅在模拟服务验证。
+- [真实只读验证](s0.md#flare-多分支规划)确认不传分支选项和显式传 `--all-branches` 的结果相同。FLARE 三个分支共 258 项、566,458,128,343 字节。测试仓 `master` 已有内容，默认映射报告 4 个冲突、8 项独有。改为三个新映射后预演通过。各次均未传输模型正文，测试仓 14 个分支头不变。未在真实站点执行整组发布。多分支实际写入、共享预算、接管与终止仅在模拟服务验证。
 - 新增[规划回归](../tests/test_sync_branch_plan.py)与[执行回归](../tests/test_sync_multi.py)。优先复查同名与前缀冲突、建仓后初始化、分支头移动、抢先创建、重复 LFS、跨调用预算和锁归属。新客户端可读 v1、v2、v3，旧客户端无法读取 v4，跨机恢复请携带原计划并使用当前客户端。
 
 ## 前轮自动创建 MS 目标分支
@@ -67,13 +67,13 @@
 
 ## 当前命令
 
-**当前单版本计划使用 v3，多分支计划使用 v4。** `61a8b1c` 将 HF 源清单与 MS 目标比较分开，`17cdabf` 调整 CLI。`sync plan` 只读取 HF 源仓元数据。源计划含固定提交、范围、文件元数据、`license` 和首轮流量上界。`sync` 和 `sync status` 在计划后指定 MS 地址。v1、v2 的旧计划已经固定目标，继续使用原命令，不能换仓。
+**默认全部分支使用 v4，显式 `--revision` 使用 v3。** `61a8b1c` 将 HF 源清单与 MS 目标比较分开，`17cdabf` 调整 CLI。`sync plan` 只读取 HF 源仓元数据。源计划含固定提交、范围、文件元数据、`license` 和首轮流量上界。`sync` 和 `sync status` 在计划后指定 MS 地址。v1、v2 的旧计划已经固定目标，继续使用原命令，不能换仓。
 
 | 任务 | 规划 | 执行 |
 |---|---|---|
 | 下载 | `ms-io download plan ms://owner/repo -o model__example.json` | `ms-io download model__example.json --local-dir ./models` |
-| 同步单版本 | `ms-io sync plan hf://owner/repo -o sync__test.json` | `ms-io sync sync__test.json ms://my-org/isolated-test --workers 4` |
-| 同步多分支 | `ms-io sync plan hf://owner/repo --all-branches -o multi.json` | `ms-io sync multi.json ms://my-org/isolated-test` |
+| 同步单版本 | `ms-io sync plan hf://owner/repo --revision main -o sync__test.json` | `ms-io sync sync__test.json ms://my-org/isolated-test --workers 4` |
+| 同步全部分支 | `ms-io sync plan hf://owner/repo -o multi.json` | `ms-io sync multi.json ms://my-org/isolated-test` |
 
 下载可用 `ms-io download model__example.json --local-dir ./models --dry-run` 核对剩余下载量。`show` 只统计整份计划。预演跳过大小不符的文件或遇到路径阻断时，返回 2 并保留报告。`--overwrite` 会覆盖所有选中的已有文件。
 
@@ -147,7 +147,7 @@ uv run --no-sync mypy src
 uv run --no-sync pytest -q -k "not test_ipv6_connection"
 ```
 
-2026-12-18，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 420 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Windows Python 3.12 加上公网 IPv6 用例共通过 421 项。Ruff 检查、格式和 mypy 全包检查通过。
+2026-12-18，Windows Python 3.10 与 3.12、Ubuntu 26.04 WSL Python 3.14 各通过 423 项离线测试。WSL 从 uv 本机缓存加载锁定版本的运行依赖和 pytest。Windows Python 3.12 加上公网 IPv6 用例共通过 424 项。Ruff 检查、格式和 mypy 全包检查通过。
 
 先前的[公开仓只读验证](s0.md#v3-只读规划与目标核对)确认规划只发出 2 次 HF GET，预演和查询各发出 5 次 MS GET。两个 HF LFS 文件均匹配，预演均为 `SKIP`，首轮读取上界为 0。状态显示 `verified=true`、`completed=false`。未读取模型正文。用模拟服务验证建仓、初始化、同一源计划多目标、从旧成功基线接管和中断后复核，未写入真实远端仓库。复核本机 20 份 v1、12 份 v2 和 1 份 v3 同步计划，计划 ID 与策略均保留。另有 2 份旧下载计划可读，按预期提醒未固定提交。
 

@@ -14,7 +14,7 @@ ms-io sync multi.json ms://my-org/model --transfer-budget 600G
 ms-io sync status multi.json ms://my-org/model
 ```
 
-`--branches` 把选定分支按参数顺序放进同一份 v4 计划。`--all-branches` 选择当前全部 HF 分支，先 `main` 再按名称排序。默认 `main → master`，其他同名。上例显式把 `gb202` 映射为 `blackwell`。源分支重复、两个源写同一目标、目标引用路径彼此冲突时拒绝规划。一次 HF 引用查询固定全部分支头，后续清单与许可按完整提交读取，相同提交复用元数据。不存在的分支、标签、元数据失败都会阻止输出整份计划。所有分支共用路径规则，见 [FLARE 实测](s0.md#flare-多分支规划)。
+`sync plan` 默认把当前全部 HF 分支放进一份 v4 计划，先 `main` 再按名称排序，排除标签和 PR。`--all-branches` 显式启用相同行为。用 `--branches` 限定分支时按参数顺序规划。默认 `main → master`，其他同名。上例显式把 `gb202` 映射为 `blackwell`。源分支重复、两个源写同一目标、目标引用路径彼此冲突时拒绝规划。一次 HF 引用查询固定全部分支头，后续清单与许可按完整提交读取，相同提交复用元数据。不存在的分支、标签、元数据失败都会阻止输出整份计划。所有分支共用路径规则，见 [FLARE 实测](s0.md#flare-多分支规划)。
 
 外层计划 ID 保护分支顺序和映射。每个成员可以还原为一份 v3 源计划，各自拥有计划 ID、锁、批次、清单和成功记录。锁和成功记录继续核对实际目标的仓库、站点、分支和起始提交。下文涉及 v3 的内容比较、锁和传输规则也适用于各成员。保留原有的 `--revision` 单版本模式，重复时分别输出独立计划，执行时显式指定 `--target-revision` 或使用 MS 默认分支。
 
@@ -63,7 +63,9 @@ ms-io sync multi.json ms://my-org/model --branch gb202 --overwrite-path config.j
 
 ## 从快照生成计划
 
-1. `ms-io sync plan hf://owner/repo -o sync__test.json` 只访问 HF。解析引用、固定提交、读取分页清单、筛选文件，并从同一次版本查询中识别[建仓许可](modelscope-io.md#新建私有仓库的许可)。不访问 MS，也不读取模型文件正文。
+以下用单版本模式展示一个分支的处理流程。多分支计划的每个成员使用相同的比较和核验规则。
+
+1. `ms-io sync plan hf://owner/repo --revision main -o sync__test.json` 只访问 HF。解析引用、固定提交、读取分页清单、筛选文件，并从同一次版本查询中识别[建仓许可](modelscope-io.md#新建私有仓库的许可)。不访问 MS，也不读取模型文件正文。
 2. `ms-io sync sync__test.json ms://my-org/model --dry-run` 只读预演一次普通启动，复用目标快照和三方比较。会在结束前确认分支没有移动，不保存或修改本地计划。
 3. `ms-io sync status sync__test.json ms://my-org/model` 可在执行前只读比较目标文件，也能在中断后核对锁和基线。只读取 MS 目录、元数据与 `.sync/` 控制文件。
 4. `ms-io sync sync__test.json ms://my-org/model` 启动时固定 MS 目标分支、可见性、起始提交、旧基线和范围外清单。根据当前目标、HF 源计划与上次验证清单确定冲突、传输动作与批次。目标摘要只取自 MS API。

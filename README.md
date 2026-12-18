@@ -53,11 +53,11 @@ ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads
 
 ## HF → ModelScope 同步（实验性）
 
-目前只支持模型仓库。`sync plan` 只读 HF 元数据，固定源提交、文件范围和建仓许可。先保存计划，预演、执行和核验时再指定 MS 仓库。可以把同一份计划带到另一台机器，或用于多个目标。
+目前只支持模型仓库。**`sync plan` 默认规划全部 HF 分支，`sync` 默认执行计划中的全部分支。** 规划只读 HF 元数据，固定源提交、文件范围和建仓许可。先保存计划，预演、执行和核验时再指定 MS 仓库。可以把同一份计划带到另一台机器，或用于多个目标。
 
 | 想了解什么 | 命令 | 访问范围 |
 |---|---|---|
-| 一份计划包含哪些分支、各自写到哪里 | `ms-io sync plan hf://owner/repo --all-branches -o all.json` | 只读 HF 分支与文件元数据，保存计划 |
+| 一份计划包含哪些分支、各自写到哪里 | `ms-io sync plan hf://owner/repo -o all.json` | 只读 HF 分支与文件元数据，保存计划 |
 | 这次选了哪些源文件 | `ms-io show PLAN` | 离线读计划 |
 | 现在执行会改哪些文件、要读多少数据 | `ms-io sync PLAN TARGET --dry-run` | 只读 MS 元数据和 `.sync/` 控制文件 |
 | 恢复还要读多少数据 | `ms-io sync PLAN TARGET --resume --dry-run` | 只读 MS，核对原计划和锁 |
@@ -67,28 +67,30 @@ ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads
 
 ### 按硬件选择模型分支
 
-[FLARE 1214](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE) 的 `main` 在[本次检查](docs/s0.md#flare-多分支规划)中只有 5 个普通文件，`gb202` 才有约 396 GB 的硬件权重。要一起同步说明和权重，用 `--branches` 生成一份计划。**`main` 默认写到 MS 的 `master`，其余分支同名。**
+不指定分支时，`main` 对应 MS 的 `master`，其余分支同名。不包含标签和 PR。`--all-branches` 仍可显式指定。规划后新增的分支需要重新规划，旧计划只执行原来选定的范围。
 
 ```bash
-ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --branches main gb202 -o flare.json
+ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE -o flare.json
 ms-io show flare.json
 ms-io sync flare.json ms://my-org/flare --dry-run
 ```
 
-`show` 离线查看映射、固定提交、文件数和许可，加 `-v` 展开文件。预演会列出冲突、待创建的分支和本次读取量。中国站正式同步时会为缺失的目标分支创建独立空分支，不继承 `master` 的文件或锁。若目标仓库也不存在，预演和执行都加 `--create-private`。其他站点需要预先准备好目标分支。
+[FLARE 1214](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE) 在[本次检查](docs/s0.md#flare-多分支规划)中有三个分支。`main` 只有 5 个普通文件，`gb202` 和 `source` 分别约 396 GB 和 171 GB。`show` 离线查看映射、固定提交、文件数和许可，加 `-v` 展开文件。预演列出冲突、待创建的分支和本次读取量。
 
-**下两条用于正式同步和核对。** 把示例地址换成自己管理的仓库，确认机器和流量能承担约 396 GB 的首轮读取后再执行。各分支依次发布，共享一次 `--transfer-budget`。任何分支失败都会停止，已完成的分支保留。
+中国站正式同步时会为缺失的目标分支创建独立空分支，不继承 `master` 的文件或锁。其他站点需要预先准备好目标分支。若仓库也不存在，预演和执行都加 `--create-private`。本例 `source` 许可未识别，用整份计划建仓还需核对后显式指定 `--license`。
+
+**正式执行前，请确认目标仓库以及约 566 GB 的首轮读取上界。** 分支按顺序发布，共享一次 `--transfer-budget`。任何分支失败都会停止，已完成的分支保留。
 
 ```bash
 ms-io sync flare.json ms://my-org/flare
 ms-io sync status flare.json ms://my-org/flare
 ```
 
-要规划所有分支，或给个别分支改名，可选用下面任意一种写法。`--all-branches` 只包含规划时已有的分支，排除标签。FLARE 的三个分支合计约 566 GB，`source` 的许可未识别，使用这份计划新建私有仓时需核对后指定 `--license`。
+只需要说明和某款硬件的权重时，用 `--branches` 缩小规划范围。也可以在规划时改名，或用原计划加 `--branch` 仅操作一个分支。
 
 ```bash
-ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --all-branches -o flare-all.json
-ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --branches main gb202:blackwell source -o flare-renamed.json
+ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --branches main gb202 -o flare-gpu.json
+ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --branches main gb202:blackwell -o flare-renamed.json
 ms-io sync flare-renamed.json ms://my-org/flare --branch gb202 --dry-run
 ```
 
@@ -163,10 +165,10 @@ ms-io sync sync__full.json ms://my-org/qwen-mirror --create-private --transfer-b
 
 ### 跟进 HF 的最新版本
 
-确认上一次已完成并保留原计划。用新文件名重新规划，不传 `--revision` 即固定 HF 当前默认分支的最新提交。省略 `-o` 会按 `sync__源仓ID__计划ID前12位.json` 自动命名，并打印路径。
+确认上一次已完成并保留原计划。这里沿用单版本同步，用 `--revision main` 固定 HF 的 `main` 最新提交。省略 `-o` 时文件名包含源仓、版本和计划 ID 前 12 位。
 
 ```bash
-ms-io sync plan hf://Qwen/Qwen3-0.6B -o sync__latest.json
+ms-io sync plan hf://Qwen/Qwen3-0.6B --revision main -o sync__latest.json
 ms-io sync sync__latest.json ms://my-org/qwen-mirror --create-private --transfer-budget 2G --dry-run
 ```
 

@@ -13,7 +13,7 @@ ModelScope IO 是社区维护的 ModelScope 下载与仓库迁移工具。发行
 | 计划 | 默认文件名 |
 |---|---|
 | 下载，未指定版本 | `{repo_type}__{repo_id}.json` |
-| 同步，未指定版本或多分支合为一份 | `sync__{源仓ID}__{plan_id前12位}.json` |
+| 同步，默认全部分支或使用 `--branches` | `sync__{源仓ID}__{plan_id前12位}.json` |
 | 显式指定 `--revision` | `{model、dataset 或 sync}__{仓库ID}__{版本名}__{plan_id前12位}.json` |
 
 版本名中的斜杠等特殊字符换为下划线，最多保留 48 个字符。文件名不含协议前缀，超过 255 个 UTF-8 字节时仅保留类型前缀与完整计划 ID。同步计划会打印实际路径。每次生成 v3 或 v4 源计划都产生新的计划 ID。可复制同一份计划到另一台机器，也可用于不同目标。恢复时保留原文件，指定原目标和分支。
@@ -52,8 +52,10 @@ URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径�
 
 ## 多分支仓库
 
+**默认规划全部 HF 分支，执行时默认同步整份计划。** 不含标签和 PR。即使 HF 仓库只有一个分支，也生成 v4 计划。执行只使用计划中已固定的分支与提交，规划后新增的分支需要重新规划。旧计划仍按原范围执行。
+
 ```bash
-ms-io sync plan hf://example/model --branches main gb202 source -o multi.json
+ms-io sync plan hf://example/model -o multi.json
 ms-io show multi.json
 ms-io sync multi.json ms://my-org/model --dry-run
 ms-io sync multi.json ms://my-org/model
@@ -62,9 +64,9 @@ ms-io sync status multi.json ms://my-org/model
 
 | 目的 | `sync plan` 的选择参数 | 结果 |
 |---|---|---|
+| 同步全部分支 | 省略参数，或显式指定 `--all-branches` | 一份计划，`main → master` 优先，其余按名称排序并保持同名 |
 | 同步选定分支 | `--branches main gb202 source` | 一份计划，依次写入 `master`、`gb202`、`source` |
 | 重命名或消除同名冲突 | `--branches main master:hf-master gb202:blackwell` | 一份计划，目标依次为 `master`、`hf-master`、`blackwell` |
-| 同步当前全部分支 | `--all-branches` | 一份计划，`main` 优先，其余按名称排序。排除标签和 PR |
 | 独立规划多个版本 | `--revision main --revision v1` | 每个版本一份计划，不能共用 `-o`。可选分支、标签或完整提交 |
 
 三种参数 `--branches`、`--all-branches`、`--revision` 互斥。前两种从一次 HF 分支列表固定完整提交，执行时不再发现新分支。`--branches` 可重复，顺序保留。同一 HF 分支只能选择一次。目标不能重名或发生路径前缀冲突。若源仓同时有 `main` 和 `master`，需像上表示例那样显式改名。包含和排除规则对各分支相同。
@@ -80,7 +82,7 @@ ms-io sync status gpu.json ms://my-org/model --branch gb202
 - 中国站正式启动时按映射自动创建缺失分支。新分支从独立空提交开始，不继承默认分支的文件、锁或成功记录。其他站点需已有目标分支。缺仓时须使用 `--create-private`，只有所有分支许可均可识别且一致时才可自动选用该许可，否则须传 `--license`，即使只选择了一个分支。
 - 预演、状态查询和终止都不创建分支。整组预检通过后按顺序执行，共用一次读取预算，各自维护锁和成功基线。首个分支失败时停止，已发布内容保留。整组 `--resume` 会复核成功分支、接管匹配的锁并启动剩余分支。`--branch HF --resume` 只接管该分支已有的匹配锁。见[恢复条件和预算](sync.md#多分支同步)。
 - 多分支的预演、执行和状态在终端显示 Rich 汇总。`show -v` 展开源文件，预演和状态用 `-v` 展开动作或差异。重定向多分支预演、执行或状态时，标准输出是一份 JSON。顶层含 `plan_id`、`source`、`target`、`branches[]`，单选仍保留数组。每行包含 `source_branch`、`target_branch`、成员 `plan_id` 和逐分支报告。预演用 `create_branches` 列出所有待创建分支。`verified` 和 `completed` 分别要求所有所选分支文件核验通过和全部完成。
-- 省略版本参数或使用 `--revision` 时仍生成单版本计划。单版本使用 `--target-revision` 指定 MS 目标分支，省略时使用 MS 默认分支。多分支计划的映射已经固定，不能再传 `--target-revision`。下载仍按每个 `--revision` 独立规划。参见 [FLARE 用例](../README.md#按硬件选择模型分支)。
+- 显式使用 `--revision REF` 生成 v3 单版本计划。要保持原先只同步 HF 主分支的用法，指定 `--revision main`，如源仓主分支另有名称则替换为实际名称。单版本使用 `--target-revision` 指定 MS 目标分支，省略时使用 MS 默认分支。多分支计划的映射已经固定，不能再传 `--target-revision`。下载仍按每个 `--revision` 独立规划。参见 [FLARE 用例](../README.md#按硬件选择模型分支)。
 
 ## 命令契约
 
@@ -125,7 +127,7 @@ ms-io download model__gb202.json --local-dir ./models/gb202 --overwrite --dry-ru
 | `--allow-pattern`、`--ignore-pattern` | sync plan 可重复。区分大小写，目录模式以 `/` 结尾，排除优先 |
 | `--revision REF` | `sync plan` 指定 HF 分支、标签或固定提交。可重复，多版本时省略 `-o` |
 | `--branches HF[:MS] ...` | `sync plan` 按给定顺序将多个分支合为一份计划，可重复使用 |
-| `--all-branches` | `sync plan` 固定当前全部 HF 分支，默认 `main → master`，其余同名 |
+| `--all-branches` | 显式使用 `sync plan` 的默认行为，固定全部 HF 分支。`main → master`，其余同名 |
 | `--branch HF` | 多分支计划只操作一个 HF 源分支。`--abort`、`--run-id`、`--overwrite-path` 必须指定所属分支 |
 | `--target-revision BRANCH` | 单版本计划选择一个 MS 分支。中国站普通启动会创建显式指定的缺失分支。接管和终止时也要指定原分支 |
 | `--dry-run` | 预演普通启动，或与 `--resume` 合用预演恢复。与 `--abort` 互斥。只有恢复预演可带 `--run-id` |
@@ -187,14 +189,14 @@ ms-io sync gb202.json ms://my-org/model-gb202 --target-revision master --dry-run
 ### 新建私有仓库的许可
 
 ```bash
-ms-io sync plan hf://Qwen/Qwen3-0.6B --allow-pattern config.json -o sync__new.json
+ms-io sync plan hf://Qwen/Qwen3-0.6B --revision main --allow-pattern config.json -o sync__new.json
 ms-io show sync__new.json
 ms-io sync sync__new.json ms://my-org/new-model --create-private
 ```
 
 规划从同一次 HF 版本查询中读取 `cardData.license` 和 `license:` 标签。只有单一、无冲突且能映射到 ModelScope 具体许可的标识才自动采用，例如 [HF 模型卡许可](https://huggingface.co/docs/hub/repositories-licenses) 中的 `apache-2.0` 对应 `Apache-2.0`。单元素列表也可识别。未声明、多许可、字段冲突、`other` 或未知标识均记为 `null`，仍能生成计划。只有确需建仓时才要求核对源许可并在执行命令中用 `--license ID` 指定。工具不会下载 README 或 LICENSE 推测许可，也不会默认填入 Apache-2.0。
 
-审阅 `license` 后再执行。计划中的许可参与计划 ID 计算，显式 `--license` 优先。已有仓库的权限和许可不变。指定 `--create-private` 后，目标若已存在且为公开或内部可见仓，预演和启动都会在列目录前拒绝。目标为已有私有仓时无需提供建仓许可。仓库中的 LICENSE 文件仍按路径筛选和普通文件规则同步。
+多分支计划逐一识别许可，所有分支均可识别且一致时才自动采用。审阅 `license` 后再执行。计划中的许可参与计划 ID 计算，显式 `--license` 优先。已有仓库的权限和许可不变。指定 `--create-private` 后，目标若已存在且为公开或内部可见仓，预演和启动都会在列目录前拒绝。目标为已有私有仓时无需提供建仓许可。仓库中的 LICENSE 文件仍按路径筛选和普通文件规则同步。
 
 新建仓库后先确认私有可见性。若要另建独立分支，默认分支上的初始化文件原样保留，内容同步只触及新分支。使用默认分支时检查初始化内容。平台初始化文件全在范围外时，以实际初始提交为起点继续。范围内存在初始化文件、出现控制记录或权限不符时停止，保留原状。此时可能已建好仓库，本次尚未提交文件或锁。先按提示用 `sync status` 核对。确认无锁且允许覆盖相应冲突后，给普通启动命令逐个加 `--overwrite-path PATH`，可以先带 `--dry-run` 复核。不要使用 `--resume`。
 
