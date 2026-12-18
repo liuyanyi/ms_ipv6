@@ -155,7 +155,7 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     status = command.add_operation(
         "status",
         request,
-        "只读核对 MS 目标文件与计划，列出差异和锁。文件一致返回 0，有差异或无法核验返回 2。",
+        "只读核对 MS 文件与锁。文件一致返回 0，有差异或无法核验返回 2。同步完成看 completed。",
     )
     for parser in (command, status):
         parser.add_argument("plan_file", help="同步计划 JSON")
@@ -174,7 +174,7 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     command.add_argument(
         "--create-private",
         action="store_true",
-        help="确认目标仓库不存在后创建私有仓库",
+        help="仅允许私有目标。确认缺仓后新建私有仓，已有公开或内部仓时停止",
     )
     command.add_argument(
         "--license",
@@ -342,6 +342,7 @@ def _sync(args: argparse.Namespace) -> None:
                     partial = {
                         "plan_id": plan["plan_id"],
                         "incomplete": True,
+                        "completed": False,
                         **transfer.metrics.report(),
                     }
                     print(json.dumps(partial), file=sys.stderr)

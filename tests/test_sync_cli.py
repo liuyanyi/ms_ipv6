@@ -75,6 +75,60 @@ def test_cli_private_creation_uses_only_reviewed_source_license(peer, tmp_path, 
     assert not any(r.url.path.startswith("/api/models/") for r in hub.requests)
 
 
+@pytest.mark.parametrize(("visibility", "label"), [(3, "internal"), (5, "public")])
+def test_create_private_refuses_non_private_before_listing_or_writing(
+    peer, tmp_path, cli, capsys, visibility, label
+):
+    hub, _ = peer
+    path = str(tmp_path / "source.json")
+    cli("sync", "plan", SOURCE, "--allow-pattern", "LICENSE", "-o", path)
+    hub.visibility = visibility
+    hub.requests.clear()
+    with pytest.raises(SystemExit, match="1"):
+        cli("sync", path, TARGET, "--create-private", "--license", "MIT")
+    err = capsys.readouterr().err
+    assert label in err and "--create-private" in err
+    assert not hub.commits and not hub.blobs
+    assert all(
+        r.url.host == "ms.test" and r.method == "GET" and "/repo/" not in r.url.path
+        for r in hub.requests
+    )
+    # The guard applies even on the read-only replay of a completed plan.
+    assert json.loads(cli("sync", path, TARGET))["completed"] is True
+    cli("sync", path, TARGET, "--create-private", exit_code=1)
+    hub.visibility = 1
+    cli("sync", path, TARGET, "--create-private", exit_code=1)  # visibility changed
+
+
+def test_create_private_accepts_existing_private_without_license(peer, tmp_path, cli):
+    hub, _ = peer
+    path = str(tmp_path / "source.json")
+    cli("sync", "plan", SOURCE, "--allow-pattern", "LICENSE", "-o", path)
+    report = json.loads(cli("sync", path, TARGET, "--create-private"))
+    assert report["completed"] is True
+    assert not any(r.url.path == "/api/v1/models" for r in hub.requests)
+    assert json.loads(cli("sync", "status", path, TARGET))["completed"] is True
+
+
+def test_completed_requires_verification_success_record_and_no_lock(
+    peer, tmp_path, cli
+):
+    hub, _ = peer
+    path = str(tmp_path / "lfs.json")
+    hub.update({"a.bin": hub.hf[hub.ref]["a.bin"]})
+    cli("sync", "plan", SOURCE, "--allow-pattern", "a.bin", "-o", path)
+    unrecorded = json.loads(cli("sync", "status", path, TARGET))
+    assert unrecorded["verified"] and unrecorded["lock"] is None
+    assert not unrecorded["baseline_recorded"] and unrecorded["completed"] is False
+    assert json.loads(cli("sync", path, TARGET))["completed"] is True
+    hub.no_digest = {"a.bin"}
+    unknown = json.loads(cli("sync", "status", path, TARGET, exit_code=2))
+    assert unknown["baseline_recorded"] and not unknown["verified"]
+    assert unknown["completed"] is False
+    hub.no_digest.clear()
+    assert json.loads(cli("sync", "status", path, TARGET))["completed"] is True
+
+
 def test_source_plan_never_initializes_ms_or_requires_its_configuration(
     peer, tmp_path, cli, monkeypatch
 ):
@@ -416,6 +470,7 @@ def test_cli_abort_unlocks_for_new_plan_and_rejects_stale_recovery(
     hub.requests.clear()
     result = json.loads(cli("sync", path, TARGET, "--abort"))
     assert result["aborted"] and result["released"] == current["run_id"]
+    assert result["completed"] is False
     assert not hub.files()
     assert all(req.url.host == "ms.test" for req in hub.requests)
     assert [(a["action"], a["path"]) for a in hub.commits[-1]["actions"]] == [

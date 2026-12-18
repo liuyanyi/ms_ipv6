@@ -75,7 +75,10 @@ class Executor:
             self.plan = self.original
             target = self.plan["target"]
             self.current = observe(
-                self.ms, target["branch"], allow_missing=target["commit"] is None
+                self.ms,
+                target["branch"],
+                allow_missing=target["commit"] is None,
+                require_private=self.plan["policy"]["create_private"] and not recovery,
             )
             if self.current.head.visibility != target["visibility"]:
                 raise ValueError("目标可见性与计划不同")
@@ -444,6 +447,7 @@ class Executor:
         self._guard()
         return {
             "aborted": True,
+            "completed": False,
             "released": owner,
             "plan_id": self.plan["plan_id"],
             "commit": self.current.commit,
@@ -526,6 +530,7 @@ class Executor:
             "content_commit": content_commit,
             "commit": self.current.commit,
             "baseline_recorded": self.current.control.lock is None,
+            "completed": report["verified"] and self.current.control.lock is None,
             "lock": self.current.control.lock,
             "committed_batches": self.completed,
             "seconds": elapsed,

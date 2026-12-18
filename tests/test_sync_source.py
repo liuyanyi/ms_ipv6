@@ -287,11 +287,13 @@ def test_v3_can_resume_published_git_over_a_v2_baseline_on_another_client(peer):
         other_hf, other_ms = hub.connect(fresh)
         pending = inspect_target(other_ms, source)
         assert pending["verified"] and pending["lock"]["matches_plan"]
+        assert pending["completed"] is False
         assert pending["committed_batches"] == 1 and not pending["baseline_recorded"]
         result = Executor(other_hf, other_ms, source, transfer_budget=0).run(
             resume=True
         )
         assert result["verified"] and result["baseline_recorded"]
+        assert result["completed"] is True
         assert result["read_bytes"] == 0 and LOCK not in hub.files()
         assert inspect_target(other_ms, source)["verified"]
     assert all(r.url.host == "ms.test" for r in hub.requests)

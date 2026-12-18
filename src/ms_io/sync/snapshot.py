@@ -44,10 +44,20 @@ class Snapshot:
 
 
 def observe(
-    ms: ModelScope, branch: str | None, *, allow_missing: bool = False
+    ms: ModelScope,
+    branch: str | None,
+    *,
+    allow_missing: bool = False,
+    require_private: bool = False,
 ) -> Snapshot:
     """List files and state at the same pinned target commit."""
-    return snapshot_at(ms, ms.head(branch, allow_missing=allow_missing))
+    head = ms.head(branch, allow_missing=allow_missing)
+    if require_private and head.visibility != "private":
+        raise ValueError(
+            f"--create-private 仅允许私有目标。{ms.uri} 已存在且可见性为 "
+            f"{head.visibility}，已停止。请核对仓库地址和可见性"
+        )
+    return snapshot_at(ms, head)
 
 
 def snapshot_at(
@@ -173,7 +183,9 @@ def bind_target(
     ms: ModelScope, plan: dict, options: TargetOptions, *, recovery: bool
 ) -> tuple[dict, Snapshot]:
     """Pin MS once per invocation, before creation, transfers or lock acquisition."""
-    snap = observe(ms, options.branch, allow_missing=True)
+    snap = observe(
+        ms, options.branch, allow_missing=True, require_private=options.create_private
+    )
     if snap.control.lock:
         if not recovery:
             raise ValueError(
@@ -220,7 +232,9 @@ def plan_from_sites(
         revision(ref)
     if branch is not None:
         revision(branch)
-    target = observe(ms, branch, allow_missing=create_private)
+    target = observe(
+        ms, branch, allow_missing=create_private, require_private=create_private
+    )
     if target.control.lock:
         raise ValueError(
             "目标分支已锁定，请用原计划查询 ms-io sync status，确认旧进程已停止后再恢复或终止"
@@ -327,15 +341,15 @@ def inspect_target(ms: ModelScope, plan: dict, *, branch: str | None = None) -> 
         and not lock
         and snap.tree[STATE].last_change == snap.head.commit
     )
-    completed = None
+    committed_batches = None
     if lock:
-        completed = lock["completed"] if matches else None
         if matches:
+            committed_batches = lock["completed"]
             hashes = lock.get("git_sha256", {})
     elif recorded:
-        completed = plan.get("binding", plan["summary"])["batches"]
+        committed_batches = plan.get("binding", plan["summary"])["batches"]
     elif target is None or snap.head.commit == target["commit"]:
-        completed = 0
+        committed_batches = 0
     report = compare(plan, snap.tree, hashes)
     if ms.head(snap.head.branch, allow_missing=snap.head.commit is None) != snap.head:
         raise ValueError("核验期间目标分支已移动")
@@ -359,11 +373,12 @@ def inspect_target(ms: ModelScope, plan: dict, *, branch: str | None = None) -> 
             if lock
             else None
         ),
-        "committed_batches": completed,
+        "committed_batches": committed_batches,
         "visible_files": report["matched"]
         + len(report["mismatch"])
         + len(report["unverifiable"]),
         "target_moved": snap.head.commit != target["commit"] if target else None,
         "uncommitted_blobs": "unknown",
         "baseline_recorded": recorded,
+        "completed": report["verified"] and recorded and lock is None,
     }
