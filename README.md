@@ -57,7 +57,7 @@ ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads
 
 | 想了解什么 | 命令 | 访问范围 |
 |---|---|---|
-| HF 或 MS 有哪些模型分支 | `ms-io branches URI` | 只读指定站点的分支引用 |
+| 一份计划包含哪些分支、各自写到哪里 | `ms-io sync plan hf://owner/repo --all-branches -o all.json` | 只读 HF 分支与文件元数据，保存计划 |
 | 这次选了哪些源文件 | `ms-io show PLAN` | 离线读计划 |
 | 现在执行会改哪些文件、要读多少数据 | `ms-io sync PLAN TARGET --dry-run` | 只读 MS 元数据和 `.sync/` 控制文件 |
 | 恢复还要读多少数据 | `ms-io sync PLAN TARGET --resume --dry-run` | 只读 MS，核对原计划和锁 |
@@ -67,33 +67,34 @@ ms-io download dataset__tencent-community__CL-bench.json --local-dir ./downloads
 
 ### 按硬件选择模型分支
 
-[FLARE 1214](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE) 的默认 `main` 在[本次检查](docs/s0.md#flare-多分支规划)中只有 5 个普通文件。要选约 396 GB 的硬件权重，指定 `gb202`。先查看分支，再生成独立计划。
+[FLARE 1214](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE) 的 `main` 在[本次检查](docs/s0.md#flare-多分支规划)中只有 5 个普通文件，`gb202` 才有约 396 GB 的硬件权重。要一起同步说明和权重，用 `--branches` 生成一份计划。**`main` 默认写到 MS 的 `master`，其余分支同名。**
 
 ```bash
-ms-io branches hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE
-ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --revision gb202 -o sync__gb202.json
-ms-io show sync__gb202.json
+ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --branches main gb202 -o flare.json
+ms-io show flare.json
+ms-io sync flare.json ms://my-org/flare --dry-run
 ```
 
-`--revision` 选 HF 源，`--target-revision` 选 MS 目标。**省略目标分支会使用 MS 默认分支**，不会从 HF 推断名称。下例先查看已有 MS 仓库并预演。中国站缺少 `gb202` 时，终端显示“待新建 MS 分支”，JSON 中 `create_branch=true`、`target.commit=null`。请核对拼写，正式启动会自动创建这个分支。
+`show` 离线查看映射、固定提交、文件数和许可，加 `-v` 展开文件。预演会列出冲突、待创建的分支和本次读取量。中国站正式同步时会为缺失的目标分支创建独立空分支，不继承 `master` 的文件或锁。若目标仓库也不存在，预演和执行都加 `--create-private`。其他站点需要预先准备好目标分支。
+
+**下两条用于正式同步和核对。** 把示例地址换成自己管理的仓库，确认机器和流量能承担约 396 GB 的首轮读取后再执行。各分支依次发布，共享一次 `--transfer-budget`。任何分支失败都会停止，已完成的分支保留。
 
 ```bash
-ms-io branches ms://my-org/flare
-ms-io sync sync__gb202.json ms://my-org/flare --target-revision gb202 --dry-run
+ms-io sync flare.json ms://my-org/flare
+ms-io sync status flare.json ms://my-org/flare
 ```
 
-新分支从独立空提交开始，不继承 `master` 上的文件、锁或成功记录。已有分支按当前内容比较。若仓库也不存在，预演和执行都要加 `--create-private` 并确认建仓许可。**下面的正式执行可能读取约 396 GB 权重**，确认机器和流量后再运行。
+要规划所有分支，或给个别分支改名，可选用下面任意一种写法。`--all-branches` 只包含规划时已有的分支，排除标签。FLARE 的三个分支合计约 566 GB，`source` 的许可未识别，使用这份计划新建私有仓时需核对后指定 `--license`。
 
 ```bash
-ms-io sync sync__gb202.json ms://my-org/flare --target-revision gb202
-ms-io sync status sync__gb202.json ms://my-org/flare --target-revision gb202
+ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --all-branches -o flare-all.json
+ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --branches main gb202:blackwell source -o flare-renamed.json
+ms-io sync flare-renamed.json ms://my-org/flare --branch gb202 --dry-run
 ```
 
-同时检查多个版本时可重复 `--revision`，此时省略 `-o`。下面只生成三份源计划，不执行同步。每份计划固定自己的源提交和许可，依次对选定的目标分支预演、执行和核对。预演、查询、恢复和终止都不会创建分支。其他 MS 站点需要已有分支。详见[创建规则](docs/sync.md#创建独立目标分支)与[实测](docs/s0.md#自动创建目标分支)。
+`--branch` 始终填 **HF 源分支**，即使目标改名为 `blackwell` 也填 `gb202`。中断后先用原计划核对 `sync status`，确认旧进程已停，再用 `--resume --dry-run` 查看整份计划的剩余工作。终止或授权覆盖必须用 `--branch` 指明一个分支。详见[恢复及共享预算](docs/sync.md#多分支同步)。
 
-```bash
-ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --revision main --revision gb202 --revision source
-```
+只同步一个指定分支也可用 `--branches gb202`。如需按标签或提交规划，用原有的 `--revision REF`，执行时用 `--target-revision BRANCH` 指定 MS 分支，省略时使用 MS 默认分支。重复 `--revision` 会生成多份独立计划，此时省略 `-o`。
 
 从已有的 MS 模型分支下载时，为不同分支使用不同的本地目录，避免同名文件被跳过。显式选择模型分支后，计划会记录分支名和完整提交，目录与文件 API 地址使用该提交。生成下载计划时会探测文件直链。
 
@@ -115,7 +116,7 @@ ms-io sync status sync__review.json ms://Qwen/Qwen3-0.6B
 
 **判断整次同步是否完成看 `completed`。** 它要求文件一致、本计划的成功基线对应当前提交、当前无锁。`status` 退出码只表示文件核验结果。一致返回 0，缺失、多出、内容不同或无法核验返回 2，仍可读取 JSON 中的锁和差异。若成功后有人又提交了其他文件，原计划的 `completed` 可能变为 `false`。它描述当前提交，历史上成功的同步仍然有效。
 
-预演在终端用 Rich 展示动作、冲突路径和读取量。超过 12 条时默认只列需核对的路径，加 `-v` 展开。重定向预演输出可取得全部文件的 JSON。`sync` 正式执行和 `sync status` 的标准输出仍为 JSON。命令提示写到标准错误。`ready=true` 只表示未发现阻断项。`budget_status=uncertain` 表示预算需要依赖部分 LFS 复用，仍可能耗尽。详见[预演与预算](docs/modelscope-io.md#只读预演)。
+预演在终端用 Rich 展示动作、冲突路径和读取量。超过 12 条时默认只列需核对的路径，加 `-v` 展开。重定向预演输出可取得全部文件的 JSON。单版本 `sync` 正式执行和 `sync status` 的标准输出仍为 JSON。多分支计划在终端以 Rich 汇总，重定向时输出一份完整 JSON。命令提示写到标准错误。`ready=true` 只表示未发现阻断项。`budget_status=uncertain` 表示预算需要依赖部分 LFS 复用，仍可能耗尽。详见[预演与预算](docs/modelscope-io.md#只读预演)。
 
 ### 用私有仓同步两个小文件
 
