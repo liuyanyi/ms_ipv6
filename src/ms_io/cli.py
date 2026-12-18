@@ -21,8 +21,9 @@ from .plans import read_plan
 from .sync import plan as sync_plan
 from .sync.execute import Executor, check_sites
 from .sync.hf import HuggingFace
+from .sync.model import repo_id
 from .sync.ms import ModelScope
-from .sync.snapshot import inspect_target, plan_from_sites
+from .sync.snapshot import TargetOptions, inspect_target, plan_from_hf
 from .utils import setup_logging
 
 
@@ -133,8 +134,7 @@ def _transfer_budget(value: str) -> int:
 def _sync_filename(plan: dict) -> str:
     """Keep separate plans available for review and recovery."""
     source = plan["source"]["uri"].removeprefix("hf://").replace("/", "__")
-    target = plan["target"]["uri"].removeprefix("ms://").replace("/", "__")
-    name = f"sync__{source}__to__{target}__{plan['plan_id'][:12]}.json"
+    name = f"sync__{source}__{plan['plan_id'][:12]}.json"
     if len(name.encode("utf-8")) > 255:
         return f"sync__{plan['plan_id']}.json"
     return name
@@ -144,43 +144,46 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
     plan = _planner(
         command,
         request,
-        "只读取清单和控制文件。新计划重传 HF 普通文件，LFS 可跳过或复用。"
-        "范围外的 .gitattributes 只允许为本批 LFS 路径精确追加规则。",
+        "只读取 HF 源仓元数据，固定版本、文件范围和许可。执行 sync 时再指定 MS 目标。",
     )
     plan.add_argument("source", help="hf://owner/repo")
-    plan.add_argument("target", help="ms://owner/repo")
     plan.add_argument(
-        "-o", "--output", help="输出同步计划 JSON，默认按源仓、目标仓和计划 ID 命名"
+        "-o", "--output", help="输出同步计划 JSON，默认按源仓和计划 ID 命名"
     )
     plan.add_argument("--revision", help="源分支、标签或完整提交")
-    plan.add_argument("--target-revision", help="目标分支")
-    plan.add_argument(
-        "--overwrite-path",
-        action="append",
-        help="允许覆盖指定冲突路径或首次接管时的同名文件，可重复",
-    )
-    plan.add_argument(
-        "--create-private",
-        action="store_true",
-        help="允许执行同步时创建确认不存在的私有目标",
-    )
-    plan.add_argument(
-        "--license",
-        dest="license_id",
-        help="与 --create-private 一起指定建仓许可。省略时从 HF 源仓元数据识别",
-    )
-    plan.add_argument(
-        "--allow-batches", action="store_true", help="允许分批发布，中间版本可见"
-    )
 
     status = command.add_operation(
         "status",
         request,
-        "只读核对目标文件与计划，列出差异和锁。文件一致返回 0，有差异或无法核验返回 2。",
+        "只读核对 MS 目标文件与计划，列出差异和锁。文件一致返回 0，有差异或无法核验返回 2。",
     )
-    status.add_argument("plan_file", help="同步计划 JSON")
+    for parser in (command, status):
+        parser.add_argument("plan_file", help="同步计划 JSON")
+        parser.add_argument(
+            "target", nargs="?", help="目标 ms://owner/repo。仅 v1/v2 旧计划省略"
+        )
+        parser.add_argument(
+            "--target-revision", help="目标分支，省略时使用仓库默认分支"
+        )
 
-    command.add_argument("plan_file", help="同步计划 JSON")
+    command.add_argument(
+        "--overwrite-path",
+        action="append",
+        help="允许覆盖指定冲突路径或首次接管时的同名文件，可重复",
+    )
+    command.add_argument(
+        "--create-private",
+        action="store_true",
+        help="确认目标仓库不存在后创建私有仓库",
+    )
+    command.add_argument(
+        "--license",
+        dest="license_id",
+        help="与 --create-private 一起指定建仓许可。省略时使用计划中的 HF 许可",
+    )
+    command.add_argument(
+        "--allow-batches", action="store_true", help="允许分批发布，中间版本可见"
+    )
     command.add_argument("--workers", type=int, help="并行传输线程数，默认 1")
     command.add_argument(
         "--transfer-budget",
@@ -241,7 +244,8 @@ def create_parser() -> argparse.ArgumentParser:
         "sync",
         parents=[request],
         help="同步模型到 ModelScope，生成计划或核对目标文件",
-        description="执行同步计划，目标分支有锁时停止。用 sync status 只读核对文件和锁。",
+        description="使用 ms-io sync PLAN ms://owner/repo [选项]。先核对目标，再发布。"
+        "有锁时停止，使用 sync status 只读核对文件和锁。",
     )
     _sync_options(sync, request)
 
@@ -256,7 +260,18 @@ def _validate_options(
     workers = getattr(args, "workers", None)
     if getattr(args, "timeout", 1) < 1 or (workers is not None and workers < 1):
         parser.error("--workers 和 --timeout 必须为正整数")
+    if args.command == "sync" and getattr(args, "target", None) is not None:
+        try:
+            repo_id(args.target, "ms")
+        except ValueError:
+            parser.error("目标仓库应使用 ms://owner/repo")
     if args.command == "sync" and args.operation == "run":
+        if args.license_id is not None and not args.create_private:
+            parser.error("--license 需与 --create-private 一起使用")
+        if (args.resume or args.abort) and (
+            args.create_private or args.overwrite_path or args.allow_batches
+        ):
+            parser.error("恢复或终止时不能改变建仓、覆盖或分批策略")
         if args.run_id is not None and not (args.resume or args.abort):
             parser.error("--run-id 只能与 --resume 或 --abort 一起使用")
         if args.abort and (workers is not None or args.transfer_budget is not None):
@@ -268,18 +283,11 @@ def _sync(args: argparse.Namespace) -> None:
     with httpx.Client(timeout=args.timeout) as client:
         if args.operation == "plan":
             hf = HuggingFace(client, args.source)
-            ms = ModelScope(client, args.target)
-            result = plan_from_sites(
+            result = plan_from_hf(
                 hf,
-                ms,
                 ref=args.revision,
-                branch=args.target_revision,
                 allow=args.allow_pattern,
                 ignore=args.ignore_pattern,
-                overwrite=args.overwrite_path,
-                create_private=args.create_private,
-                license_id=args.license_id,
-                allow_batches=args.allow_batches,
             )
             output = Path(
                 args.output if args.output is not None else _sync_filename(result)
@@ -289,21 +297,35 @@ def _sync(args: argparse.Namespace) -> None:
                 encoding="utf-8",
             )
             sync_plan.show(result)
-            if args.license_id is None and "license" in result["policy"]:
-                print("从 HF 元数据识别的建仓许可", result["policy"]["license"])
             print("同步计划已保存", output)
             return
 
         plan = sync_plan.validate_plan(read_plan(args.plan_file))
-        hf = HuggingFace(client, plan["source"]["uri"])
-        ms = ModelScope(client, plan["target"]["uri"])
+        if plan["schema_version"] == sync_plan.SCHEMA_VERSION:
+            if args.target is None:
+                print("请在同步计划后指定目标仓库 ms://owner/repo", file=sys.stderr)
+                raise SystemExit(2)
+            target = args.target
+        else:
+            if args.target is not None or args.target_revision is not None:
+                raise ValueError("旧同步计划已固定目标仓库和分支，请省略目标参数")
+            target = plan["target"]["uri"]
+        ms = ModelScope(client, target)
         if args.operation == "run":
+            hf = HuggingFace(client, plan["source"]["uri"])
             executor = Executor(
                 hf,
                 ms,
                 plan,
                 workers=args.workers or 1,
                 transfer_budget=args.transfer_budget,
+                options=TargetOptions(
+                    branch=args.target_revision,
+                    overwrite=args.overwrite_path,
+                    create_private=args.create_private,
+                    license_id=args.license_id,
+                    allow_batches=args.allow_batches,
+                ),
             )
             try:
                 if args.abort:
@@ -327,8 +349,9 @@ def _sync(args: argparse.Namespace) -> None:
                     raise SystemExit(130) from None
                 raise
         else:
-            check_sites(hf, ms, plan)
-            report = inspect_target(ms, plan)
+            if "target" in plan:
+                check_sites(HuggingFace(client, plan["source"]["uri"]), ms, plan)
+            report = inspect_target(ms, plan, branch=args.target_revision)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         if not report["verified"]:
             raise SystemExit(2)
