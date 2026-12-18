@@ -96,6 +96,9 @@ class NextSteps:
             "仅在确认旧进程已停止且锁 ID 未变后，选择以下操作。", style="yellow"
         )
         if resume:
+            self.out.print(
+                "预算只对本次调用生效。恢复前按剩余额度设置 --transfer-budget。"
+            )
             self.out.print("按文件恢复")
             self._command("resume", owner=owner)
         self.out.print("终止同步并移除锁，保留已提交文件。此操作不会停止其他进程。")
@@ -109,6 +112,13 @@ class NextSteps:
                 f"不一致 {len(report['mismatch'])}   目标独有 {len(report['extra'])}   "
                 f"无法核验 {len(report['unverifiable'])}"
             )
+            reasons = {
+                "missing_source_digest": "此计划尚无源文件摘要",
+                "missing_target_digest": "MS 未返回目标文件摘要",
+                "missing_both_digests": "缺少源文件和目标文件摘要",
+            }
+            for path, code in report["unverifiable_reasons"].items():
+                self.out.print(path, reasons[code], style="yellow")
             if report["completed"]:
                 self.out.print(
                     "同步已完成，文件与成功基线一致，当前无锁。", style="green"
@@ -146,16 +156,13 @@ class NextSteps:
                 "仅在逐个核对并确认允许覆盖以下冲突路径后使用", style="yellow"
             )
         elif initialized:
-            self.out.print("确认初始化内容后，按普通同步重新开始。")
+            self.out.print("确认初始化内容后，先预演普通同步。")
         elif not batches:
             return
         if batches:
             self.out.print("以下预演假定允许分批发布，中间版本可见。")
-        self._command(
-            "preview" if self.args.dry_run or batches else "start",
-            overwrite=paths,
-            batches=batches,
-        )
+        self._command("preview", overwrite=paths, batches=batches)
+        self.out.print("核对预演结果、范围和预算后，去掉 --dry-run 再正式启动。")
 
     def failure(self, error: BaseException, executor: Executor | None = None) -> None:
         """Use an existing snapshot only. Error handling must not initiate requests."""
@@ -216,7 +223,7 @@ class NextSteps:
                 self.out.print("终止后，若确认要覆盖此路径，请先重新预演。")
                 self._command("preview", overwrite=(error.path,))
             return
-        if executor.plan["summary"]["conflicts"] or executor.plan["summary"]["blocked"]:
+        if any(executor.plan["summary"][k] for k in ("conflicts", "blocked", "extra")):
             self.review(executor.plan["files"])
         elif isinstance(error, BudgetExceeded):
             self._command("preview")

@@ -115,9 +115,16 @@ def show_preview(result: dict, *, verbose: bool) -> None:
         f"读取上限 {_size(summary['read_upper_bytes'])}（不含重试）"
     )
     if result["transfer_budget"] is not None:
+        status = {
+            "sufficient": "可覆盖首轮上界",
+            "insufficient": "不足以覆盖必读量",
+            "uncertain": "需复用部分 LFS 对象",
+        }[result["budget_status"]]
         out.print(
             f"预算 {result['transfer_budget']:,} 字节（含重试），"
             f"首轮需 {summary['required_read_bytes']:,} 至 {summary['read_upper_bytes']:,} 字节。"
+            + status,
+            style="green" if result["budget_status"] == "sufficient" else "yellow",
         )
     files = result["files"]
     if not verbose and len(files) > 12:
@@ -133,5 +140,5 @@ def show_preview(result: dict, *, verbose: bool) -> None:
         out.print(warning, style="yellow")
     for issue in result["issues"]:
         out.print(issue, style="bold red")
-    if result["ready"]:
+    if result["ready"] and result["budget_status"] != "uncertain":
         out.print("元数据检查通过。执行时会重新检查目标。", style="green")

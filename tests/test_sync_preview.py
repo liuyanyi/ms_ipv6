@@ -42,6 +42,7 @@ def test_preview_costs_deduplicate_lfs_without_a_source_client(
     monkeypatch.delenv("HF_TOKEN")
     args = ("sync", planned, TARGET, "--dry-run", "--transfer-budget")
     low = json.loads(cli(*args, "0", exit_code=2))
+    assert low["budget_status"] == "insufficient"
     assert low["dry_run"] and not low["ready"] and low["issues"]
     assert low["summary"] == {
         "create": 4,
@@ -58,7 +59,10 @@ def test_preview_costs_deduplicate_lfs_without_a_source_client(
     }
     uncertain = json.loads(cli(*args, "6"))
     assert uncertain["ready"] and uncertain["warnings"]
-    assert not json.loads(cli(*args, "1K"))["warnings"]
+    assert uncertain["budget_status"] == "uncertain"
+    exact = json.loads(cli(*args, "9"))
+    assert exact["budget_status"] == "sufficient" and not exact["warnings"]
+    assert json.loads(cli(*args[:-1]))["budget_status"] == "unlimited"
     assert uncertain["target"]["commit"] == hub.head and uncertain["baseline"] is None
     assert {r["path"]: r["transfer"] for r in uncertain["files"]} == {
         "a.bin": "UNKNOWN",
@@ -196,10 +200,39 @@ def test_preview_rejects_moving_head_and_lock_without_takeover(peer, cli, planne
     assert "已变化" in changed.err and not changed.out
     assert_metadata_only(hub)
     hub.fail = None
+    hub.update({"outside": None})
     cli(*args, "--transfer-budget", "0", exit_code=1)
     hub.requests.clear()
     locked = cli(*args, "--dry-run", capture=True, exit_code=1)
     assert "锁定" in locked.err and not locked.out
+    assert_metadata_only(hub)
+
+
+def test_extra_requires_fixing_scope_before_any_writes(peer, cli, planned):
+    hub, _ = peer
+    hub.update({"independent.txt": b"keep"})
+    args = ("sync", planned, TARGET)
+    review = json.loads(cli(*args, "--dry-run", exit_code=2))
+    assert review["summary"]["extra"] == 1 and not review["ready"]
+    stopped = cli(*args, capture=True, exit_code=1)
+    assert "EXTRA" in stopped.err and "independent.txt" in stopped.err
+    assert "--overwrite-path" not in stopped.err and not hub.commits
+    status = json.loads(cli("sync", "status", planned, TARGET, exit_code=2))
+    assert status["extra"] == ["independent.txt"] and status["lock"] is None
+    assert_metadata_only(hub)
+
+
+def test_unverifiable_reasons_do_not_require_model_reads(peer, cli, planned):
+    hub, _ = peer
+    hub.update(hub.hf[hub.ref])
+    hub.no_digest = {"a.bin", "empty.txt"}
+    status = json.loads(cli("sync", "status", planned, TARGET, exit_code=2))
+    assert status["unverifiable_reasons"] == {
+        "a.bin": "missing_target_digest",
+        "empty.txt": "missing_both_digests",
+        "LICENSE": "missing_source_digest",
+    }
+    assert status["unverifiable"] == sorted(status["unverifiable_reasons"])
     assert_metadata_only(hub)
 
 

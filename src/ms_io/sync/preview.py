@@ -70,9 +70,7 @@ def preview(
     if counts["CONFLICT"] or counts["BLOCKED"]:
         issues.append("存在冲突或证据不足。读取量仅含已分批的文件，处理后请重新预演。")
     if counts["EXTRA"]:
-        issues.append(
-            "目标独有文件会保留。执行可能写入其他文件，但严格核验将失败并留下锁。"
-        )
+        issues.append("目标独有文件会保留。执行将在写入前停止，请核对同步范围。")
     if conditional:
         warnings.append(
             "首次接管的同大小普通文件需在执行时读取 HF 核对，内容不同会停止。"
@@ -81,11 +79,16 @@ def preview(
         issues.append(
             f"需要 {batches} 批内容提交。确认允许中间版本可见后加 --allow-batches。"
         )
-    if transfer_budget is not None:
-        if transfer_budget < required:
-            issues.append("读取预算低于必读量，执行会因预算不足停止。")
-        elif transfer_budget < required + pending:
-            warnings.append("预算能否满足首轮读取取决于 MS 能复用多少 LFS 对象。")
+    if transfer_budget is None:
+        budget_status = "unlimited"
+    elif transfer_budget < required:
+        budget_status = "insufficient"
+        issues.append("读取预算低于必读量，执行会因预算不足停止。")
+    elif transfer_budget < required + pending:
+        budget_status = "uncertain"
+        warnings.append("预算能否满足首轮读取取决于 MS 能复用多少 LFS 对象。")
+    else:
+        budget_status = "sufficient"
     if not ms.headers:
         warnings.append("当前匿名预演。实际同步需要 MODELSCOPE_API_TOKEN。")
     return {
@@ -111,6 +114,7 @@ def preview(
         "license": bound["policy"].get("license") if creating else None,
         "needs_allow_batches": needs_consent,
         "transfer_budget": transfer_budget,
+        "budget_status": budget_status,
         "summary": {
             "create": counts["CREATE"],
             "update": counts["UPDATE"],

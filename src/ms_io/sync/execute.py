@@ -469,12 +469,17 @@ class Executor:
             raise ValueError("指定 RUN_ID 时必须明确恢复或终止")
         self._begin_attempt(recovery=resume)
         summary = self.plan["summary"]
-        if summary["blocked"] or summary["conflicts"]:
+        if summary["blocked"] or summary["conflicts"] or summary["extra"]:
             details = "，".join(
                 f"{row['path']} ({row['reason']})"
                 for row in self.plan["files"]
-                if row["publish"] in ("BLOCKED", "CONFLICT")
+                if row["publish"] in ("BLOCKED", "CONFLICT", "EXTRA")
             )
+            if summary["extra"]:
+                raise ValueError(
+                    "同步范围含目标独有文件 (EXTRA)，无法通过严格核验。"
+                    "已在写入前停止，请核对路径并调整计划范围 " + details
+                )
             raise ValueError("存在未解决的冲突或缺失证据，无法执行 " + details)
         active = self._preflight(resume=resume, expected_run_id=expected_run_id)
         metrics = self.transfer.metrics

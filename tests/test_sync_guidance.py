@@ -76,6 +76,9 @@ def test_created_repository_guides_review_and_explicit_start_without_lock(
     assert next_args.overwrite_path == [".gitattributes", "README.md"]
     assert next_args.create_private and next_args.license_id == "Apache-2.0"
     assert next_args.workers == 2 and next_args.transfer_budget == 1024
+    assert next_args.dry_run and json.loads(cli(*restart))["ready"]
+    assert not hub.commits
+    restart.remove("--dry-run")
     assert json.loads(cli(*restart))["completed"]
     assert sum(r.url.path == "/api/v1/models" for r in hub.requests) == 1
 
@@ -103,13 +106,14 @@ def test_conflict_review_retains_overrides_and_never_turns_preview_into_write(
     assert "--dry-run" in review and json.loads(cli(*review))["ready"]
     failed = cli(*args, capture=True, exit_code=1)
     status, start = commands(failed.err)
-    assert "--dry-run" not in start and "--resume" not in start
+    assert "--dry-run" in start and "--resume" not in start
     assert "staging" in status and "27" in status and "[red]" in failed.err
     assert create_parser().parse_args(start).overwrite_path == [
         "-x.txt",
         "file [red] $data.txt",
     ]
-    assert not hub.commits
+    assert json.loads(cli(*start))["ready"] and not hub.commits
+    start.remove("--dry-run")
     assert json.loads(cli(*start))["completed"]
     assert all(
         r.url.path.endswith("/staging")

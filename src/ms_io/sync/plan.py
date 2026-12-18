@@ -631,7 +631,7 @@ def show(plan: dict) -> None:
     if plan["summary"]["batches"] > 1:
         line("分批发布，中间版本可见", style="yellow")
     if plan["summary"]["extra"]:
-        line("extra 会保留，严格核验将失败，成功基线不会推进", style="yellow")
+        line("EXTRA 路径会保留，执行将在写入前停止。请核对同步范围。", style="yellow")
     plan_rows(
         out,
         ("批次", "动作", "传输", "存储", "字节", "路径", "原因"),

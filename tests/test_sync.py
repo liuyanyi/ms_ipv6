@@ -264,7 +264,7 @@ def test_lock_replaced_between_snapshot_and_commit_blocks_writes(
     assert not hub.blobs
 
 
-def test_crlf_failure_and_extra_preserve_old_state(peer):
+def test_extra_blocks_before_publication_and_crlf_failure_preserves_old_state(peer):
     hub, client = peer
     hf, ms = hub.connect(client)
     assert Executor(hf, ms, plan_from_sites(hf, ms)).run()["verified"]
@@ -274,8 +274,14 @@ def test_crlf_failure_and_extra_preserve_old_state(peer):
     hub.hf[hub.ref] = {**hub.hf[SOURCE_SHA], "LICENSE": b"a\r\nb\r\n"}
     hub.normalize = True
     plan = plan_from_sites(hf, ms)
+    hub.requests.clear()
+    with pytest.raises(ValueError, match="EXTRA.*keep"):
+        Executor(hf, ms, plan).run()
+    assert all(r.method == "GET" and r.url.host == "ms.test" for r in hub.requests)
+    assert hub.files() == {**old, "keep": b"extra"}
+    plan = plan_from_sites(hf, ms, ignore=["keep"])
     report = Executor(hf, ms, plan).run()
-    assert not report["verified"] and report["extra"] == ["keep"]
+    assert not report["verified"] and report["extra"] == []
     assert hub.files()["keep"] == b"extra" and LOCK in hub.files()
     assert report["mismatch"][0]["path"] == "LICENSE"
     assert report["mismatch"][0]["matches_after_crlf_to_lf"] is True

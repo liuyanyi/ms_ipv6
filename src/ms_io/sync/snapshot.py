@@ -336,6 +336,7 @@ def compare(plan: dict, tree: Tree, git_sha256: dict[str, str] | None = None) ->
         "extra": [],
         "mismatch": [],
         "unverifiable": [],
+        "unverifiable_reasons": {},
         "matched": 0,
         "evidence": {},
     }
@@ -353,6 +354,13 @@ def compare(plan: dict, tree: Tree, git_sha256: dict[str, str] | None = None) ->
             )
         elif not src.sha256 or not dst.sha256:
             report["unverifiable"].append(path)
+            if not src.sha256 and not dst.sha256:
+                reason = "missing_both_digests"
+            elif not src.sha256:
+                reason = "missing_source_digest"
+            else:
+                reason = "missing_target_digest"
+            report["unverifiable_reasons"][path] = reason
         else:
             report["matched"] += 1
         if dst:
