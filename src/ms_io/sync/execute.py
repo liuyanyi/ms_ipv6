@@ -8,7 +8,7 @@ from .actions import check_budget, inline
 from .attributes import ATTRIBUTES, check_append
 from .hf import HuggingFace
 from .http import CHUNK, RemoteError
-from .model import LOCK, STATE, TOOLS, File, Head
+from .model import LOCK, STATE, TOOLS, Head
 from .ms import ModelScope
 from .plan import SCHEMA_VERSION, outside_hash, validate_plan
 from .snapshot import (
@@ -21,7 +21,7 @@ from .snapshot import (
     observe,
     snapshot_at,
 )
-from .state import Control, final_actions, lock_data, records, source_file, user_files
+from .state import Control, final_actions, lock_data, records
 from .transfer import Transfer
 
 # Keep the original 35.5 s total sleep allowance, limiting the longest
@@ -116,76 +116,22 @@ class Executor:
             raise ValueError("已失去锁")
 
     def _check_tree(self, completed: int) -> None:
-        snap = self.current
-        previous = snap.control
-        if previous.fingerprint() != self.target["prior_state"]:
-            raise ValueError("目标成功基线发生变化")
-        baseline = previous.baseline(
-            self.plan["source"]["uri"], self.plan["source"]["site"]
-        )
-        scope = self.plan["scope"]
-        tree = user_files(snap.tree)
-        changes = {p for p in tree if selected(p, scope)}
-        for row in self.plan["files"]:
-            path = row["path"]
-            if row["baseline"] != baseline.get(path):
-                raise ValueError(f"历史基线不一致 {path}")
-            published = row["batch"] and row["batch"] <= completed
-            if not published and row["target"] is None:
-                continue
-            expected = (
-                source_file(row, self.transfer.git_sha256)
-                if published
-                else File(**row["target"])
-            )
-            actual = tree.get(path)
-            if actual and (
-                expected.matches(actual)
-                or (row["publish"] == "EXTRA" and expected == actual)
-            ):
-                changes.discard(path)
-            else:
-                changes.add(path)
-        if changes:
-            raise ValueError("目标路径已变化或证据不足 " + ", ".join(sorted(changes)))
-        self._check_outside(tree, completed)
+        self.current.check_files(self.plan, completed, self.transfer.git_sha256)
+        self._check_outside(completed)
 
-    def _check_outside(self, tree: dict[str, File], completed: int) -> None:
+    def _check_outside(self, completed: int) -> None:
         """Revalidate permitted additions cumulatively, including after takeover."""
-        scope = self.plan["scope"]
-        expected = self.target["outside"]
-        actual = outside_hash(tree, scope)
-        if actual == expected or actual == self._validated_outside:
-            return
-        start = self.target["commit"]
-        original = user_files(self.ms.tree(start)) if start else {}
-        if outside_hash(original, scope) != expected:
-            raise ValueError("无法确认同步范围外的起始状态")
-        current = user_files(tree)
-        changed = {
-            p
-            for p in original.keys() | current.keys()
-            if not selected(p, scope) and original.get(p) != current.get(p)
-        }
-        if changed == {ATTRIBUTES} and self.plan["policy"].get("allow_lfs_attributes"):
-            paths = {
-                row["path"]
-                for row in self.plan["files"]
-                if row["batch"]
-                and row["batch"] <= completed
-                and row["storage"] == "lfs"
-            }
+        candidate = self.current.pending_attributes(
+            self.ms, self.plan, completed, validated=self._validated_outside
+        )
+        if candidate:
+            old, new, paths = candidate
             check_append(
-                self.ms,
-                start,
-                original.get(ATTRIBUTES),
-                self.current.commit,
-                current.get(ATTRIBUTES),
-                paths,
+                self.ms, self.target["commit"], old, self.current.commit, new, paths
             )
-            self._validated_outside = actual
-            return
-        raise ValueError("范围外目标文件发生变化 " + ", ".join(sorted(changed)))
+            self._validated_outside = outside_hash(
+                self.current.tree, self.plan["scope"]
+            )
 
     def _commit(
         self,
@@ -352,21 +298,6 @@ class Executor:
         )
         self.completed = number
 
-    def _require_lock(self, expected_run_id: str | None) -> dict:
-        """Bind the operation to a validated lock at the observed branch head."""
-        lock = self.current.control.lock
-        if not lock:
-            raise ValueError(
-                "目标分支没有锁，不能恢复或终止。请用 ms-io sync status 核对文件与基线"
-            )
-        if not self.current.matches_lock(self.plan):
-            raise ValueError("其他计划持锁，或锁与当前分支头或成功基线不符")
-        if expected_run_id is not None and lock["run_id"] != expected_run_id:
-            raise ValueError(
-                "锁持有者与指定的 RUN_ID 不符，请重新查询 ms-io sync status"
-            )
-        return lock
-
     def _can_defer_lock(self) -> bool:
         """Bound preparation without a lock to one chunk of serial Git reads."""
         summary = self.plan["summary"]
@@ -418,7 +349,7 @@ class Executor:
         target = self.target
         snap = self.current
         if resume or snap.control.lock:
-            lock = self._require_lock(expected_run_id)
+            lock = self.current.require_lock(self.plan, expected_run_id)
             if not resume:
                 raise TargetLocked(self.branch)
             self.completed = lock["completed"]
@@ -440,7 +371,7 @@ class Executor:
     def abort(self, *, expected_run_id: str | None = None) -> dict:
         """End the interrupted sync without rolling back files or advancing state."""
         self._begin_attempt(recovery=True)
-        owner = self._require_lock(expected_run_id)["run_id"]
+        owner = self.current.require_lock(self.plan, expected_run_id)["run_id"]
         self._commit([inline(LOCK, b"", "delete")], "abort", None, expected_owner=owner)
         self._guard()
         return {
@@ -458,7 +389,7 @@ class Executor:
         for mismatch in report["mismatch"]:
             if self.transfer.lf_digests.get(mismatch["path"]) == mismatch["actual"]:
                 mismatch["matches_after_crlf_to_lf"] = True
-        self._check_outside(tree, self.completed)
+        self._check_outside(self.completed)
         return report
 
     def run(self, *, resume: bool = False, expected_run_id: str | None = None) -> dict:

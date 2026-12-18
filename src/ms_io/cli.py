@@ -198,12 +198,12 @@ def _sync_options(command: _CommandParser, request: argparse.ArgumentParser) -> 
         "执行模式",
         "默认正式同步。中断后先用 ms-io sync status 核对锁，确认旧进程已停止。",
     )
-    mode = modes.add_mutually_exclusive_group()
-    mode.add_argument(
+    modes.add_argument(
         "--dry-run",
         action="store_true",
-        help="只读预演目标文件动作和 HF 读取量，不建仓、不写锁、不读取模型正文。-v 列出所有文件",
+        help="只读预演文件动作和 HF 读取量。与 --resume 合用只估算剩余批次。-v 列出所有文件",
     )
+    mode = modes.add_mutually_exclusive_group()
     mode.add_argument(
         "--resume", action="store_true", help="接管本计划的锁并按文件恢复"
     )
@@ -275,6 +275,8 @@ def _validate_options(
         except ValueError:
             parser.error("目标仓库应使用 ms://owner/repo")
     if args.command == "sync" and args.operation == "run":
+        if args.abort and args.dry_run:
+            parser.error("--abort 不接受 --dry-run。核对锁请用 sync status")
         if args.license_id is not None and not args.create_private:
             parser.error("--license 需与 --create-private 一起使用")
         if (args.resume or args.abort) and (
@@ -301,7 +303,14 @@ def _run_sync(
     executor = None
     try:
         if args.dry_run:
-            result = preview(ms, plan, options, transfer_budget=args.transfer_budget)
+            result = preview(
+                ms,
+                plan,
+                options,
+                transfer_budget=args.transfer_budget,
+                resume=args.resume,
+                expected_run_id=args.run_id,
+            )
             show_preview(result, verbose=args.verbose)
             if not result["ready"]:
                 if result["summary"]["conflicts"] or result["needs_allow_batches"]:

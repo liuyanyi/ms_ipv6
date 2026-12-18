@@ -9,7 +9,7 @@ from rich.console import Console
 
 from ms_io import console
 from ms_io.plans import read_plan
-from ms_io.sync.model import TOOLS
+from ms_io.sync.model import LOCK, TOOLS
 from ms_io.sync.snapshot import plan_from_sites
 
 from .hub import SOURCE, SOURCE_SHA, TARGET
@@ -122,6 +122,7 @@ def test_preview_after_success_distinguishes_replay_and_replan(
         cli("sync", planned, TARGET, "--dry-run", "--transfer-budget", "0")
     )
     assert replay["replay"] and replay["summary"]["skip"] == 4
+    assert replay["committed_batches"] == 1
     assert replay["summary"]["read_upper_bytes"] == replay["summary"]["batches"] == 0
     assert replay["target"]["commit"] == synced["commit"] and replay["ready"]
     new = json.loads(cli("sync", fresh, TARGET, "--dry-run"))
@@ -290,8 +291,93 @@ def test_rich_preview_shows_literal_paths_and_expands_on_request(
     assert "LICENSE" in buf.getvalue() and "UNKNOWN" in buf.getvalue()
 
 
-@pytest.mark.parametrize("other", ["--resume", "--abort", "--run-id=1234"])
+@pytest.mark.parametrize("other", ["--abort", "--run-id=1234"])
 def test_preview_rejects_recovery_options_before_io(peer, cli, planned, other):
     hub, _ = peer
     cli("sync", planned, TARGET, "--dry-run", other, exit_code=2)
     assert not hub.requests
+
+
+def test_resume_preview_counts_only_pending_batches_and_keeps_owner(
+    peer, cli, tmp_path, monkeypatch
+):
+    hub, _ = peer
+    hub.branches.append("stage/gpu")
+    monkeypatch.setattr("ms_io.sync.plan.MAX_ACTIONS", 3)
+    hub.hf[hub.ref] = {
+        "01.txt": b"ab",
+        "02.bin": b"abc",
+        "03.txt": b"next",
+        "04.bin": b"abc",
+        "05.bin": b"later",
+    }
+    path = str(tmp_path / "multi.json")
+    cli("sync", "plan", SOURCE, "-o", path)
+    args = ("sync", path, TARGET, "--target-revision", "stage/gpu")
+    cli(*args, "--allow-batches", "--transfer-budget", "5", exit_code=1)
+    before = hub.files()
+    lock = json.loads(before[LOCK])
+    assert lock["completed"] == 1
+    owner = lock["run_id"]
+    hub.requests.clear()
+    review = (*args, "--resume", "--dry-run", "--run-id")
+    with monkeypatch.context() as env:
+        env.setenv("HF_ENDPOINT", "unavailable")
+        env.delenv("HF_TOKEN")
+        stale = cli(*review, "old-owner", exit_code=1, capture=True)
+        assert "RUN_ID" in stale.err
+        result = json.loads(cli(*review, owner, "--transfer-budget", "4"))
+        assert (
+            result["resume"] and result["ready"] and not result["needs_allow_batches"]
+        )
+        assert result["committed_batches"] == 1 and result["lock"]["run_id"] == owner
+        assert result["budget_status"] == "uncertain"
+        counts = result["summary"]
+        assert counts["batches"] == counts["skip"] == 2
+        assert counts["required_read_bytes"] == 4 and counts["pending_lfs_bytes"] == 5
+        assert counts["read_upper_bytes"] == 9
+        assert [r["transfer"] for r in result["files"]] == [
+            "SKIP",
+            "SKIP",
+            "INLINE",
+            "REUSE",
+            "UNKNOWN",
+        ]
+        assert not json.loads(
+            cli(*review, owner, "--transfer-budget", "3", exit_code=2)
+        )["ready"]
+        hub.no_digest = {"01.txt"}
+        broken = cli(*review, owner, exit_code=1, capture=True)
+        assert "01.txt" in broken.err
+        hub.no_digest.clear()
+    assert_metadata_only(hub)
+    assert hub.files() == before
+    done = json.loads(
+        cli(*args, "--resume", "--run-id", owner, "--transfer-budget", "9")
+    )
+    assert done["completed"] and done["read_bytes"] == counts["read_upper_bytes"]
+    assert LOCK not in hub.files()
+
+
+def test_resume_preview_requires_matching_plan_and_no_policy_change(
+    peer, cli, planned, tmp_path
+):
+    hub, _ = peer
+    args = ("sync", planned, TARGET, "--resume", "--dry-run")
+    for option in (
+        "--create-private",
+        "--allow-batches",
+        "--overwrite-path=LICENSE",
+        "--abort",
+    ):
+        cli(*args, option, exit_code=2)
+    assert not hub.requests
+    cli(*args, exit_code=1)
+    assert_metadata_only(hub)
+    other = str(tmp_path / "other.json")
+    cli("sync", "plan", SOURCE, "-o", other)
+    cli("sync", other, TARGET, "--transfer-budget", "0", exit_code=1)
+    hub.requests.clear()
+    failed = cli(*args, capture=True, exit_code=1)
+    assert "其他计划" in failed.err
+    assert_metadata_only(hub)

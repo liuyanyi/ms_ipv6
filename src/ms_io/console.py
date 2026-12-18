@@ -101,6 +101,9 @@ def show_preview(result: dict, *, verbose: bool) -> None:
     else:
         out.print("目标提交", target["commit"])
     out.print("同源基线", baseline["source_commit"] if baseline else "无")
+    if result["resume"]:
+        out.print("恢复预演 · 锁 ID", result["lock"]["run_id"], style="bold yellow")
+        out.print(f"已提交 {result['committed_batches']} 批，以下仅估算剩余读取量。")
     out.print(
         f"CREATE {summary['create']}   UPDATE {summary['update']}   SKIP {summary['skip']}   "
         f"内容提交 {summary['batches']} 批"

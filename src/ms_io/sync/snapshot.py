@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 
 from ..plans import selected
+from .attributes import ATTRIBUTES
 from .hf import HuggingFace
 from .model import LOCK, STATE, TOOLS, File, Head, Tree, hex_id, revision
 from .ms import ModelScope
@@ -12,6 +13,7 @@ from .plan import (
     BatchConsentRequired,
     make_plan,
     make_source_plan,
+    outside_hash,
 )
 from .state import Control, git_digest_paths, read_control, source_file, user_files
 
@@ -57,6 +59,90 @@ class Snapshot:
             and self.control.fingerprint() == target["prior_state"]
             and self.tree[LOCK].last_change == self.commit
         )
+
+    def require_lock(self, plan: dict, expected_run_id: str | None) -> dict:
+        """Bind the operation to a validated lock at the observed branch head."""
+        lock = self.control.lock
+        if not lock:
+            raise ValueError(
+                "目标分支没有锁，不能恢复或终止。请用 ms-io sync status 核对文件与基线"
+            )
+        if not self.matches_lock(plan):
+            raise ValueError("其他计划持锁，或锁与当前分支头或成功基线不符")
+        if expected_run_id is not None and lock["run_id"] != expected_run_id:
+            raise ValueError(
+                "锁持有者与指定的 RUN_ID 不符，请重新查询 ms-io sync status"
+            )
+        return lock
+
+    def check_files(
+        self, plan: dict, completed: int, git_sha256: dict[str, str]
+    ) -> None:
+        """Validate the prior baseline and every path at a publication checkpoint."""
+        previous = self.control
+        if previous.fingerprint() != plan["target"]["prior_state"]:
+            raise ValueError("目标成功基线发生变化")
+        baseline = previous.baseline(plan["source"]["uri"], plan["source"]["site"])
+        scope = plan["scope"]
+        tree = user_files(self.tree)
+        changes = {p for p in tree if selected(p, scope)}
+        for row in plan["files"]:
+            path = row["path"]
+            if row["baseline"] != baseline.get(path):
+                raise ValueError(f"历史基线不一致 {path}")
+            published = row["batch"] and row["batch"] <= completed
+            if not published and row["target"] is None:
+                continue
+            expected = (
+                source_file(row, git_sha256) if published else File(**row["target"])
+            )
+            actual = tree.get(path)
+            if actual and (
+                expected.matches(actual)
+                or (row["publish"] == "EXTRA" and expected == actual)
+            ):
+                changes.discard(path)
+            else:
+                changes.add(path)
+        if changes:
+            raise ValueError("目标路径已变化或证据不足 " + ", ".join(sorted(changes)))
+
+    def pending_attributes(
+        self,
+        ms: ModelScope,
+        plan: dict,
+        completed: int,
+        *,
+        validated: str | None = None,
+    ) -> tuple[File | None, File | None, set[str]] | None:
+        """Allow only a candidate LFS append. Only execution may inspect its bytes."""
+        tree = self.tree
+        scope = plan["scope"]
+        expected = plan["target"]["outside"]
+        actual = outside_hash(tree, scope)
+        if actual == expected or actual == validated:
+            return None
+        start = plan["target"]["commit"]
+        original = user_files(ms.tree(start)) if start else {}
+        if outside_hash(original, scope) != expected:
+            raise ValueError("无法确认同步范围外的起始状态")
+        current = user_files(tree)
+        changed = {
+            p
+            for p in original.keys() | current.keys()
+            if not selected(p, scope) and original.get(p) != current.get(p)
+        }
+        if changed == {ATTRIBUTES} and plan["policy"].get("allow_lfs_attributes"):
+            paths = {
+                row["path"]
+                for row in plan["files"]
+                if row["batch"]
+                and row["batch"] <= completed
+                and row["storage"] == "lfs"
+            }
+            if paths and original.get(ATTRIBUTES) and current.get(ATTRIBUTES):
+                return original[ATTRIBUTES], current[ATTRIBUTES], paths
+        raise ValueError("范围外目标文件发生变化 " + ", ".join(sorted(changed)))
 
 
 class TargetLocked(ValueError):

@@ -121,6 +121,16 @@ def test_exact_append_takeover_and_success_replay(peer, monkeypatch):
     lock = json.loads(hub.files()[LOCK])
     assert lock["completed"] == 1
     hub.requests.clear()
+    review = preview(
+        ms, plan, TargetOptions(), resume=True, expected_run_id=lock["run_id"]
+    )
+    assert review["summary"]["batches"] == review["summary"]["read_upper_bytes"] == 0
+    assert any(ATTRIBUTES in item for item in review["warnings"])
+    assert all(
+        r.method == "GET" and r.url.params.get("FilePath") != ATTRIBUTES
+        for r in hub.requests
+    )
+    assert lock == json.loads(hub.files()[LOCK])
     report = Executor(hf, ms, plan).run(resume=True, expected_run_id=lock["run_id"])
     assert report["verified"] and report["read_bytes"] == 0
     assert sum(r.url.params.get("FilePath") == ATTRIBUTES for r in hub.requests) == 2

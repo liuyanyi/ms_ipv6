@@ -97,7 +97,7 @@ class NextSteps:
         )
         if resume:
             self.out.print(
-                "预算只对本次调用生效。恢复前按剩余额度设置 --transfer-budget。"
+                "预算只对本次调用生效。恢复前按剩余额度设置 --transfer-budget，追加 --dry-run 可先预演。"
             )
             self.out.print("按文件恢复")
             self._command("resume", owner=owner)
