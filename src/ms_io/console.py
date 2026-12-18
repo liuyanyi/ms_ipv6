@@ -55,6 +55,46 @@ def _size(size: int) -> str:
     return f"{size} B"
 
 
+def show_download_preview(result: dict, *, verbose: bool) -> None:
+    """Report planned local actions without exposing signed download URLs."""
+    out = console()
+    if not out.is_terminal:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    summary = result["summary"]
+    out.print("离线预演 · 只检查本地路径和大小，未校验内容", style="bold cyan")
+    out.print(
+        result["source"] or "-", result["revision"] or "-", "→", result["local_dir"]
+    )
+    out.print(
+        f"DOWNLOAD {summary['download']}   OVERWRITE {summary['overwrite']}   "
+        f"SKIP {summary['skip']}   BLOCKED {summary['blocked']}"
+    )
+    out.print(
+        f"需下载 {_size(summary['known_download_bytes'])}，另有 {summary['unknown_download_sizes']} 个文件大小未知（不含重试）。"
+    )
+    rows = result["files"]
+    if not verbose and len(rows) > 12:
+        rows = [r for r in rows if r["reason"]]
+        out.print("仅列出需核对的路径。加 -v 查看全部文件。", style="dim")
+    if rows:
+        plan_rows(
+            out,
+            ("动作", "计划字节", "本地字节", "路径与原因"),
+            (
+                (
+                    r["action"],
+                    r["size"] if r["size"] is not None else "?",
+                    r["local_size"] if r["local_size"] is not None else "-",
+                    (r["path"] + "  " + r["reason"]).rstrip(),
+                )
+                for r in rows
+            ),
+        )
+    for warning in result["warnings"]:
+        out.print(warning, style="yellow")
+
+
 def _actions(out: Console, files: list[dict]) -> None:
     styles = {
         "CREATE": "green",

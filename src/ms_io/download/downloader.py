@@ -31,7 +31,7 @@ from ..utils import (
     normalize_raw_dns,
     resolve_aaaa_records,
 )
-from .plan import load_plan, plan_id, repository_id, validate_files
+from .plan import load_plan, local_size, plan_id, repository_id, validate_files
 from .schema import Plan, PlanFile
 
 
@@ -517,11 +517,7 @@ class ModelScopeDownloader:
         root_dir = os.path.abspath(local_dir)
         root = os.path.realpath(root_dir)
         for item in files:
-            target = os.path.join(root_dir, item["path"])
-            if os.path.commonpath(
-                [root, os.path.realpath(target)]
-            ) != root or os.path.islink(target + ".part"):
-                raise ValueError("下载路径超出目标目录或临时文件为符号链接")
+            local_size(root, item["path"], overwrite=overwrite)
         os.makedirs(root_dir, exist_ok=True)
 
         # 进度条设置

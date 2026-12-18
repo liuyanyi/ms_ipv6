@@ -15,9 +15,9 @@ from loguru import logger
 from modelscope_hub import HubError
 
 from . import __version__
-from .console import console, show_preview
+from .console import console, show_download_preview, show_preview
 from .download.downloader import ModelScopeDownloader
-from .download.plan import repository_id, show_plan
+from .download.plan import preview_download, repository_id, show_plan
 from .guidance import NextSteps
 from .plans import read_plan
 from .sync import plan as sync_plan
@@ -118,6 +118,11 @@ def _download_options(command: _CommandParser, common: argparse.ArgumentParser) 
         help="auto/system/aliyun/tencent/cloudflare/google/quad9 或自定义 DNS 地址，默认 auto",
     )
     command.add_argument("--overwrite", action="store_true", help="覆盖已存在文件")
+    command.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="离线检查本地路径和大小，估算待下载量，不写文件",
+    )
 
 
 def _transfer_budget(value: str) -> int:
@@ -412,6 +417,14 @@ def _sync(args: argparse.Namespace) -> None:
 
 
 def _download(args: argparse.Namespace) -> None:
+    if args.operation == "run" and args.dry_run:
+        report = preview_download(
+            args.plan_file, args.local_dir, overwrite=args.overwrite
+        )
+        show_download_preview(report, verbose=args.verbose)
+        if not report["ready"]:
+            raise SystemExit(2)
+        return
     downloader = ModelScopeDownloader(use_ipv4=args.operation == "run")
     if args.operation == "plan":
         try:
@@ -463,25 +476,26 @@ def main() -> None:
     _validate_options(parser, args)
     setup_logging(
         verbose=getattr(args, "verbose", False),
-        use_tqdm=args.command == "download" and args.operation == "run",
+        use_tqdm=args.command == "download"
+        and args.operation == "run"
+        and not args.dry_run,
     )
-    if args.command == "download":
-        _download(args)
-    else:
-        try:
-            if args.command == "show":
-                plan = read_plan(args.plan_file)
-                if plan.get("kind") == "sync":
-                    sync_plan.show(sync_plan.validate_plan(plan))
-                else:
-                    show_plan(args.plan_file)
+    try:
+        if args.command == "download":
+            _download(args)
+        elif args.command == "show":
+            plan = read_plan(args.plan_file)
+            if plan.get("kind") == "sync":
+                sync_plan.show(sync_plan.validate_plan(plan))
             else:
-                _sync(args)
-        except (ValueError, OSError) as e:
-            console(stderr=True).print(
-                f"{args.command} 失败 {e}", style="bold red", soft_wrap=True
-            )
-            raise SystemExit(1) from None
+                show_plan(args.plan_file)
+        else:
+            _sync(args)
+    except (ValueError, OSError) as e:
+        console(stderr=True).print(
+            f"{args.command} 失败 {e}", style="bold red", soft_wrap=True
+        )
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Shared validation for download plan creation, inspection and execution."""
 
 import os
+import stat
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
@@ -10,6 +11,8 @@ from loguru import logger
 from ..console import console, plan_rows
 from ..plans import digest, read_plan
 from .schema import Plan
+
+LEGACY_WARNING = "旧版下载计划未固定提交，请核对来源和文件摘要"
 
 
 def repository_id(value: str) -> str:
@@ -76,7 +79,7 @@ def validate_files(plan: Plan) -> None:
             raise ValueError(f"文件与目录或临时路径冲突 {path}")
 
 
-def load_plan(path: str) -> Plan:
+def load_plan(path: str, *, warn_legacy: bool = True) -> Plan:
     plan = cast(Plan, read_plan(path))
     if any(k in plan for k in ("schema_version", "kind", "plan_id")):
         if (
@@ -90,11 +93,101 @@ def load_plan(path: str) -> Plan:
         if plan.get("source") != "ms://" + repository_id(plan.get("repo_id", "")):
             raise ValueError("下载源与仓库 ID 不一致")
     elif plan.get("version", 1) == 1:
-        logger.warning("旧版下载计划未固定提交，请核对来源和文件摘要")
+        if warn_legacy:
+            logger.warning(LEGACY_WARNING)
     else:
         raise ValueError("不支持的旧计划版本")
     validate_files(plan)
     return plan
+
+
+def local_size(root: str, path: str, *, overwrite: bool) -> int | None:
+    """Share path safety and file checks between preview and execution."""
+    target = os.path.join(root, path)
+    temporary = target + ".part"
+    if os.path.commonpath([root, os.path.realpath(target)]) != root or os.path.islink(
+        temporary
+    ):
+        raise ValueError("下载路径超出目标目录或临时文件为符号链接")
+    try:
+        info = os.stat(target)
+    except FileNotFoundError:
+        # Windows can also report a missing file when a parent is a file.
+        parent = Path(target).parent
+        while not parent.exists() and parent != parent.parent:
+            if parent.is_symlink():
+                raise ValueError("上级目录是失效的符号链接") from None
+            parent = parent.parent
+        if not parent.is_dir():
+            raise ValueError("上级路径不是目录") from None
+        size = None
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("目标路径不是普通文件")
+        size = info.st_size
+    if (size is None or overwrite) and os.path.exists(temporary):
+        if not os.path.isfile(temporary):
+            raise ValueError("临时路径不是普通文件")
+    return size
+
+
+def preview_download(plan_path: str, local_dir: str, *, overwrite: bool) -> dict:
+    """Inspect only local filesystem metadata, without creating a client or directory."""
+    plan = load_plan(plan_path, warn_legacy=False)
+    root = os.path.realpath(os.path.abspath(local_dir))
+    rows: list[dict] = []
+    warnings = [] if "schema_version" in plan else [LEGACY_WARNING]
+    for item in plan["files"]:
+        path, size = item["path"], item.get("size")
+        existing = None
+        reason = ""
+        try:
+            existing = local_size(root, path, overwrite=overwrite)
+        except (OSError, ValueError) as exc:
+            action, reason = "BLOCKED", str(exc)
+        else:
+            action = (
+                "DOWNLOAD" if existing is None else "OVERWRITE" if overwrite else "SKIP"
+            )
+        mismatch = existing is not None and size is not None and existing != size
+        if mismatch:
+            reason = "本地大小与计划不同"
+        rows.append(
+            {
+                "path": path,
+                "action": action,
+                "size": size,
+                "local_size": existing,
+                "size_mismatch": mismatch,
+                "reason": reason,
+            }
+        )
+    transfers = [r for r in rows if r["action"] in ("DOWNLOAD", "OVERWRITE")]
+    counts = {
+        action.lower(): sum(r["action"] == action for r in rows)
+        for action in ("DOWNLOAD", "OVERWRITE", "SKIP", "BLOCKED")
+    }
+    mismatches = sum(r["action"] == "SKIP" and r["size_mismatch"] for r in rows)
+    if mismatches:
+        warnings.append(
+            "大小不符的已有文件仍会跳过。请单独移走这些文件，或用 --overwrite 预演覆盖所有已有文件。"
+        )
+    return {
+        "dry_run": True,
+        "ready": not counts["blocked"] and not mismatches,
+        "local_dir": root,
+        "source": plan.get("source", plan.get("repo_id")),
+        "revision": plan.get("revision"),
+        "plan_id": plan.get("plan_id"),
+        "summary": {
+            **counts,
+            "skipped_size_mismatches": mismatches,
+            "known_download_bytes": sum(r["size"] or 0 for r in transfers),
+            "unknown_download_sizes": sum(r["size"] is None for r in transfers),
+        },
+        "warnings": warnings,
+        "files": rows,
+    }
 
 
 def show_plan(path: str) -> None:
