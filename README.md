@@ -75,15 +75,21 @@ ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35
 ms-io show sync__gb202.json
 ```
 
-下例假定你已在 MS 创建独立的 `gb202` 分支。`--revision` 选 HF 源，`--target-revision` 选 MS 目标。**省略目标分支会使用 MS 默认分支**。工具不会按 HF 分支名自动建分支。`--create-private` 只在缺仓时创建带 `master` 的私有仓。
+`--revision` 选 HF 源，`--target-revision` 选 MS 目标。**省略目标分支会使用 MS 默认分支**，不会从 HF 推断名称。下例先查看已有 MS 仓库并预演。中国站缺少 `gb202` 时，终端显示“待新建 MS 分支”，JSON 中 `create_branch=true`、`target.commit=null`。请核对拼写，正式启动会自动创建这个分支。
 
 ```bash
 ms-io branches ms://my-org/flare
 ms-io sync sync__gb202.json ms://my-org/flare --target-revision gb202 --dry-run
+```
+
+新分支从独立空提交开始，不继承 `master` 上的文件、锁或成功记录。已有分支按当前内容比较。若仓库也不存在，预演和执行都要加 `--create-private` 并确认建仓许可。**下面的正式执行可能读取约 396 GB 权重**，确认机器和流量后再运行。
+
+```bash
+ms-io sync sync__gb202.json ms://my-org/flare --target-revision gb202
 ms-io sync status sync__gb202.json ms://my-org/flare --target-revision gb202
 ```
 
-同时检查多个版本时可重复 `--revision`，此时省略 `-o`。下面只生成三份源计划，不执行同步。每份计划固定自己的源提交和许可，依次对选定的目标分支预演、执行和核对。新目标分支应从未包含其他分支 `.sync/` 记录的提交建立。也可用不同的 MS 仓库分别保存各版本。
+同时检查多个版本时可重复 `--revision`，此时省略 `-o`。下面只生成三份源计划，不执行同步。每份计划固定自己的源提交和许可，依次对选定的目标分支预演、执行和核对。预演、查询、恢复和终止都不会创建分支。其他 MS 站点需要已有分支。详见[创建规则](docs/sync.md#创建独立目标分支)与[实测](docs/s0.md#自动创建目标分支)。
 
 ```bash
 ms-io sync plan hf://local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.35bpw-FLARE --revision main --revision gb202 --revision source
@@ -148,7 +154,7 @@ ms-io sync sync__full.json ms://my-org/qwen-mirror --create-private --transfer-b
 ms-io sync status sync__full.json ms://my-org/qwen-mirror
 ```
 
-若新仓自动生成的 `README.md`、`.gitattributes` 等文件在同步范围内，命令会在建仓后停止并列出路径。本次尚未写锁，先用 `status` 核对。仅当下列两条路径确实冲突且你允许用 HF 版本覆盖时，才使用这个示例。检查通过后去掉 `--dry-run` 普通启动。若初始化文件都在范围外，工具会保留它们并继续。
+同步到新仓默认分支时，若平台自动生成的 `README.md`、`.gitattributes` 等文件在同步范围内，命令会在建仓后停止并列出路径。本次尚未写锁，先用 `status` 核对。仅当下列两条路径确实冲突且你允许用 HF 版本覆盖时，才使用这个示例。检查通过后去掉 `--dry-run` 普通启动。若初始化文件都在范围外，工具会保留它们并继续。
 
 ```bash
 ms-io sync sync__full.json ms://my-org/qwen-mirror --create-private --transfer-budget 2G --overwrite-path README.md --overwrite-path .gitattributes --dry-run
@@ -176,7 +182,7 @@ ms-io sync status sync__latest.json ms://my-org/qwen-mirror
 
 ### 非默认分支中断后恢复
 
-**同一目标分支同时只允许一个发布进程。** 一个进程可用 `--workers 4` 并行传文件。以下独立示例假定中断任务从一开始就在已有的 `staging` 分支上运行。接手机器需保留原计划和目标地址，每条命令都指定原分支。
+**同一目标分支同时只允许一个发布进程。** 一个进程可用 `--workers 4` 并行传文件。以下独立示例假定中断任务从一开始就在 `staging` 分支上运行。接手机器需保留原计划和目标地址，每条命令都指定原分支。
 
 ```bash
 ms-io sync status sync__latest.json ms://my-org/qwen-mirror --target-revision staging
@@ -196,7 +202,7 @@ ms-io sync status sync__latest.json ms://my-org/qwen-mirror --target-revision st
 
 ### 站点和传输说明
 
-中国站通过同站点的 `.git/info/refs` HTTPS 请求确认分支头，无需安装 Git。私有仓 LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。HF 普通文件转 MS LFS 时逐个暂存，超过 8 MiB 使用系统临时目录。HF LFS 权重直接流式传输。
+中国站通过同站点的 `.git/info/refs` HTTPS 请求确认分支头。仅在正式启动且需建分支时用 Git Smart HTTP 创建引用，无需安装 Git。私有仓 LFS 上传和对象核对使用经核实的 `MODELSCOPE_LFS_ENDPOINT=https://lfs.modelscope.cn`。HF 普通文件转 MS LFS 时逐个暂存，超过 8 MiB 使用系统临时目录。HF LFS 权重直接流式传输。
 
 MS 目标文件核验依赖 API 提供的大小和 SHA-256。普通文件的预期摘要在执行时计算，尚无本计划的记录时同名同大小文件可能列入 `unverifiable`。`unverifiable_reasons` 会按路径说明缺少源摘要、目标摘要还是两者都缺。文本换行转换仍按原始字节严格核验。范围外 `.gitattributes` 的追加检查、[提交次数](docs/sync.md#提交次数)、[分段耗时](docs/sync.md#核验与报告)与[单写者约束](docs/sync.md#http-发布的单写者约束)见[同步设计](docs/sync.md)。实测见[小文件提交合并](docs/s0.md#小文件提交合并实测)。
 

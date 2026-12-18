@@ -5,7 +5,9 @@
 - 发行包和 CLI 更名为 `ms-io`，模块迁入 `src/ms_io`。下载使用 `download plan`、`download test` 和 `download`。同步使用 `sync plan`、`sync` 和 `sync status`。两类计划都可用 `show` 离线审阅。
 - 精简 CLI。版本查询统一用 `ms-io --version`，下载覆盖统一用 `--overwrite`。移除 `ms-io version` 和 `--no-skip-existing`。同步规划省略 `-o` 时按源仓和计划 ID 自动命名。
 - 支持 `ms://owner/repo`、仓库 ID 简写及旧 v1 下载计划。新计划包含类型和摘要，执行前检查路径与内容。
-- 新增 `branches` 列出 HF 或 MS 模型分支与完整提交。两种 `plan` 支持多个 `--revision`，每个版本保存独立计划。下载显式选择 MS 模型分支时固定提交。同步按 `--target-revision` 选择单个已有分支。
+- 新增 `branches` 列出 HF 或 MS 模型分支与完整提交。两种 `plan` 支持多个 `--revision`，每个版本保存独立计划。下载显式选择 MS 模型分支时固定提交。同步按 `--target-revision` 选择单个目标分支。
+- 在 ModelScope 中国站，正式 `sync` 自动创建显式指定的缺失目标分支。新分支从空提交开始，独立保存文件、锁和成功记录。预演标记 `create_branch`，执行报告 `branch_created`，状态报告 `branch_exists`。建仓仍需 `--create-private`。
+- 核对新分支首次发布 LFS 时平台生成的范围外 `.gitattributes`，仅接受已验证的初始模板和实际提交路径的精确追加规则。
 - `download PLAN --local-dir DIR --dry-run` 只读本地路径和大小。区分新增、跳过、覆盖和路径阻断，并报告大小不符及未知大小的文件。
 - 下载失败返回非零退出码。带查询参数的 CDN 地址在执行时重新获取。
 - 增加实验性 HF → ModelScope 模型同步。支持固定版本快照、三方计划、流式传输和显式接管。HTTP 发布要求同一目标分支同时只有一个发布进程，进程内可并行传输文件。

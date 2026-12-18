@@ -48,7 +48,7 @@ ms-io sync status gb202.json ms://my-org/model-gb202
 | `ms://owner/repo` | `hf://owner/repo` | 预留，首版明确拒绝 |
 | 其他组合 | 任意 | 拒绝，不推断为本地上传或双向同步 |
 
-URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径和路径穿越。源分支、标签或提交由 `--revision` 指定，省略时解析源默认分支。目标必须是分支，已有仓库默认使用其默认分支，新仓默认 `master`。自定义分支不存在时明确报错。源站点记录在计划中，执行同步时必须一致。MS 站点由执行环境指定。恢复时还要匹配远端锁记录的目标站点、仓库和分支。
+URI 仅标识平台与仓库。拒绝凭据、查询串、片段、额外路径和路径穿越。源分支、标签或提交由 `--revision` 指定，省略时解析源默认分支。目标必须是分支，已有仓库默认使用其默认分支，新仓默认 `master`。中国站允许在正式同步时[新建独立目标分支](sync.md#创建独立目标分支)。源站点记录在计划中，执行同步时必须一致。MS 站点由执行环境指定。恢复时还要匹配远端锁记录的目标站点、仓库和分支。
 
 ## 多分支仓库
 
@@ -62,7 +62,17 @@ ms-io download plan model ms://my-org/model --revision gb202 -o model__gb202.jso
 - `branches` 只列模型分支。HF 使用 `/api/models/{repo}/refs` 的 `branches`，MS 使用[发布时相同的分支引用](sync.md#从快照生成计划)。不混入标签，不按提交相同猜测默认分支。终端显示 Rich 表格，管道输出 `uri`、`site` 和按名称排序的 `branches[]`，每项包含 `name` 和完整 `commit`。查询不固定下一次规划时的分支头。需要精确复现时用完整提交号规划。
 - 两个 `plan` 均可重复指定不同的 `--revision REF`。共用筛选条件，每个版本独立保存。指定多个版本时省略 `-o`。同步多版本规划默认逐份打印摘要与路径，加 `-v` 展开全部文件，或稍后用 `show`。一个版本失败会停止后续规划，已经保存的计划仍在。
 - HF 源分支、标签和完整提交只决定源快照。MS 模型下载显式指定分支或 40 位小写提交号时，下载计划 v1 增加 `commit`，保留 `revision` 原值。目录请求和每条文件 API URL 均使用 `commit`。下载阶段沿用原直链处理。省略版本时仍使用 `master`。数据集将版本交给 Hub 客户端，不保证固定提交。
-- 一次 `sync` 或 `sync status` 只接受一个 MS 目标分支。`--target-revision` 需在执行、预演、查询、接管和终止时保持一致。省略则选择 MS 默认分支。对多个硬件版本分别使用独立分支或仓库，避免同一路径相互覆盖。工具不自动创建自定义分支，也不迁移 Git 历史。新分支应从未带其他分支 `.sync/` 的提交建立。参见 [FLARE 示例](../README.md#按硬件选择模型分支)。
+- 一次 `sync` 或 `sync status` 只接受一个 MS 目标分支。`--target-revision` 需在执行、预演、查询、接管和终止时保持一致。省略则选择 MS 默认分支。对多个硬件版本分别使用独立分支或仓库，避免同一路径相互覆盖。参见 [FLARE 示例](../README.md#按硬件选择模型分支)。
+- 仅中国站 `https://modelscope.cn` 的 v3 普通启动会自动创建显式指定且不存在的目标分支。使用分支短名，避免同名标签、已有分支的路径前缀和提交号。新分支从独立的空提交开始，不复制默认分支文件、锁、成功记录或源 Git 历史。已有分支继续按其现状比较。其他站点需先准备目标分支。
+- `--create-private` 控制仓库创建和可见性。已有仓库创建分支无需再加建仓参数。仓库也缺失时，必须带 `--create-private` 并明确许可。需要同步到新仓的自定义分支时，可以在同一条命令里再加 `--target-revision`。
+
+```bash
+ms-io sync gb202.json ms://my-org/flare --target-revision gb202 --dry-run
+ms-io sync gb202.json ms://my-org/flare --target-revision gb202
+ms-io sync status gb202.json ms://my-org/flare --target-revision gb202
+```
+
+请先核对预演中显示的分支名。正式启动会重新读取目标。预演之后若同名分支已出现，正式启动按已有分支处理。建分支过程中若被其他写者抢先创建或无法确认结果，当前命令停止。先查 `branches` 和 `sync status`，确认分支和锁后再决定是否重新启动。查询、预演、恢复、终止及下载都不建分支。
 
 ## 命令契约
 
@@ -107,13 +117,13 @@ ms-io download model__gb202.json --local-dir ./models/gb202 --overwrite --dry-ru
 | `-o FILE` | sync plan 可选。自动命名符合 Git 忽略的 `sync__*.json`。只执行可信来源的计划 |
 | `--allow-pattern`、`--ignore-pattern` | sync plan 可重复。区分大小写，目录模式以 `/` 结尾，排除优先 |
 | `--revision REF` | `sync plan` 指定 HF 分支、标签或固定提交。可重复，多版本时省略 `-o` |
-| `--target-revision BRANCH` | `sync` 与 `sync status` 指定 MS 分支。接管和终止时也要指定原分支 |
+| `--target-revision BRANCH` | 选择一个 MS 分支。中国站普通启动会创建显式指定的缺失分支。接管和终止时也要指定原分支 |
 | `--dry-run` | 预演普通启动，或与 `--resume` 合用预演恢复。与 `--abort` 互斥。只有恢复预演可带 `--run-id` |
 | `--overwrite-path PATH` | `sync` 启动时可重复。仅接受冲突或首次接管时要求内容一致的精确路径，包含目标独立删除。MS 已有文件缺少 SHA-256 时不能强制覆盖 |
-| `--create-private` | 仅允许私有目标。已有公开仓和内部可见仓会停止。正式启动时带令牌两次确认缺仓后才创建，仅可新建 master 分支 |
+| `--create-private` | 仅允许私有目标。已有公开仓和内部可见仓会停止。正式启动时带令牌两次确认缺仓后才创建。新仓默认分支为 `master` |
 | `--license ID` | 仅配合 `--create-private` 指定建仓许可，显式值优先。省略时采用源计划中识别的许可 |
 | `--allow-batches` | `sync` 启动时授权分批发布，中间版本可见。实际动作超出单批预算且未授权时，写入前报错 |
-| `--transfer-budget SIZE` | 预演时对比首轮读取估计，执行或恢复时限制源内容读取量。所有批次、线程、内联和重试共用，按整文件预留。省略时仍遵守计划上界和重试次数限制。设为 0 时不读取非空源文件，仍允许写锁、提交和核验 |
+| `--transfer-budget SIZE` | 预演时对比首轮读取估计，执行或恢复时限制源内容读取量。所有批次、线程、内联和重试共用，按整文件预留。省略时仍遵守计划上界和重试次数限制。设为 0 时不读取非空源文件，仍允许建仓、建分支、写锁、提交和核验 |
 | `--workers N`、`--timeout SEC` | 同步默认 1 个传输线程，HTTP 超时默认 60 秒。下载默认 4 个线程 |
 | `--resume` | 确认旧进程已经停止后恢复。锁须与原计划和当前分支头匹配，成功接管后生成新的运行 ID |
 | `--abort` | 终止并解锁。下次普通启动重新检查目标。与 `--resume` 互斥，不接受传输预算或 worker 设置 |
@@ -137,7 +147,7 @@ ms-io sync gb202.json ms://my-org/model-gb202 --resume --transfer-budget 512M
 ms-io sync gb202.json ms://my-org/model-gb202 --target-revision master --dry-run --transfer-budget 1.5G
 ```
 
-`show` 离线看源计划，`--dry-run` 回答按这些参数启动会发生什么，`sync status` 核对当前文件和锁。预演可使用普通启动时的分支、私有仓保护、建仓许可、逐路径覆盖、分批和预算选项。检查过程中只对 MS 发出 GET，读取元数据、分支引用和必要的 `.sync/` 控制文件。不会读取 HF 或 MS 模型正文、协商 LFS 对象、创建仓库、持锁、发布或改写计划。末尾重新核对目标分支头与可见性。公开目标支持匿名预演，实际同步仍需令牌。
+`show` 离线看源计划，`--dry-run` 回答按这些参数启动会发生什么，`sync status` 核对当前文件和锁。预演可使用普通启动时的分支、私有仓保护、建仓许可、逐路径覆盖、分批和预算选项。检查过程中只对 MS 发出 GET，读取元数据、分支引用和必要的 `.sync/` 控制文件。不会读取 HF 或 MS 模型正文、协商 LFS 对象、创建仓库或分支、持锁、发布或改写计划。末尾重新核对目标分支头与可见性。公开目标支持匿名预演，实际同步仍需令牌。
 
 恢复预演使用 `sync PLAN TARGET --resume --dry-run [--run-id RUN_ID]`，可用 `--transfer-budget` 指定本次剩余额度。必须有原计划的有效锁，不能更改建仓、覆盖和分批策略。只读重建原动作并核对已提交文件，不接管锁、不重算源版本。如有需要逐字核对的范围外 `.gitattributes` 改动，预演给出提示，正式恢复时才读取原文。
 
@@ -149,6 +159,7 @@ ms-io sync gb202.json ms://my-org/model-gb202 --target-revision master --dry-run
 | `resume`、`lock`、`committed_batches` | 恢复预演列出匹配锁的 `run_id` 与已提交批数，已提交路径为 `SKIP`，`committed_batch` 保留原批次。`summary.batches` 与读取量只计剩余工作 |
 | `budget_status` | `unlimited` 未传本次预算，`sufficient` 可覆盖首轮上界，`uncertain` 需复用部分 LFS 对象，`insufficient` 低于必读量。`ready=true` 仍可能为 `uncertain` |
 | `target`、`baseline` | 目标地址、站点、分支、可见性和当前提交。`baseline` 为同源成功记录的计划 ID 和源提交，无可用同源记录时为 null |
+| `create_branch` | 将新建独立分支时为 true，终端显示“待新建 MS 分支”，`target.commit=null`。与 `create_private` 分别报告，两者可以同时为 true |
 | `create_private`、`license`、`replay` | 预计会创建私有仓时列出许可。原计划已在当前提交成功且仍能核验时 `replay=true`，全部跳过、读取量为 0 |
 | `files[]` | 逐文件的 `path`、`size`、`publish`、`transfer`、`batch` 和 `reason`。首次接管同大小普通文件时标记 `require_match=true`，执行时读取 HF 才能判定是否一致 |
 | `summary` | `create`、`update`、`skip`、`conflicts`、`blocked`、`extra` 为各动作的路径数。`require_match` 是待核对路径数，`batches` 仅计内容批次 |
@@ -175,7 +186,7 @@ ms-io sync sync__new.json ms://my-org/new-model --create-private
 
 审阅 `license` 后再执行。计划中的许可参与计划 ID 计算，显式 `--license` 优先。已有仓库的权限和许可不变。指定 `--create-private` 后，目标若已存在且为公开或内部可见仓，预演和启动都会在列目录前拒绝。目标为已有私有仓时无需提供建仓许可。仓库中的 LICENSE 文件仍按路径筛选和普通文件规则同步。
 
-新建后检查可见性和初始化内容。平台初始化文件全在范围外时，以实际初始提交为起点继续。范围内存在初始化文件、出现控制记录或权限不符时停止，保留原状。此时可能已建好仓库，本次尚未提交文件或锁。先按提示用 `sync status` 核对。确认无锁且允许覆盖相应冲突后，给普通启动命令逐个加 `--overwrite-path PATH`，可以先带 `--dry-run` 复核。不要使用 `--resume`。
+新建仓库后先确认私有可见性。若要另建独立分支，默认分支上的初始化文件原样保留，内容同步只触及新分支。使用默认分支时检查初始化内容。平台初始化文件全在范围外时，以实际初始提交为起点继续。范围内存在初始化文件、出现控制记录或权限不符时停止，保留原状。此时可能已建好仓库，本次尚未提交文件或锁。先按提示用 `sync status` 核对。确认无锁且允许覆盖相应冲突后，给普通启动命令逐个加 `--overwrite-path PATH`，可以先带 `--dry-run` 复核。不要使用 `--resume`。
 
 ### 站点与凭据
 
@@ -185,7 +196,7 @@ ms-io sync sync__new.json ms://my-org/new-model --create-private
 
 ### 文件核验与退出码
 
-`sync status` 只访问 MS，将目标分支当前快照与计划固定的 HF 源文件逐一对比。它不会刷新源版本、发布文件、解锁或推进成功基线。它只读取 MS 元数据与 `.sync/` 控制记录。带令牌确认目标仓库不存在时，报告 `commit=null`，所选源文件全部列为缺失。
+`sync status` 只访问 MS，将目标分支当前快照与计划固定的 HF 源文件逐一对比。它不会刷新源版本、发布文件、解锁或推进成功基线。它只读取 MS 元数据与 `.sync/` 控制记录。中国站缺少指定分支，或带令牌确认目标仓库不存在时，报告 `branch_exists=false`、`commit=null`，所选文件全部缺失，返回 2。仅缺分支时保留仓库 `target.visibility`，缺仓时此字段为 null。当前分支存在时报告 `branch_exists=true`。正式同步结果的 `branch_created` 表示本次是否新建了独立分支。
 
 ```bash
 ms-io sync status gb202.json ms://my-org/model-gb202
